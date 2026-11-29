@@ -1375,6 +1375,9 @@ export class AppController {
   }
 
   private bindGlobalShortcuts(): void {
+    this.el<HTMLElement>('ctx-menu').addEventListener('contextmenu', (e) => e.preventDefault());
+    this.el<HTMLElement>('inline-popover').addEventListener('contextmenu', (e) => e.preventDefault());
+
     document.addEventListener('pointerdown', (e) => {
       const target = e.target as HTMLElement | null;
       if (!target) return;

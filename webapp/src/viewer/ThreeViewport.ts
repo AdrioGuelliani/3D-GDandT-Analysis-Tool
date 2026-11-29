@@ -122,13 +122,16 @@ export class ThreeViewport {
   private orthoHalfH = 34;
 
   // Pointer interaction state
-  private pointerDown = false;
-  private pointerBtn = 0;
+  private activePointerId: number | null = null;
+  private pointerMode: 'none' | 'orbit' | 'pan' = 'none';
+  private pointerBtn = -1;
   private pointerStartX = 0;
   private pointerStartY = 0;
   private pointerLastX = 0;
   private pointerLastY = 0;
   private pointerMoved = false;
+  private suppressContextMenuUntil = 0;
+  private cleanupFns: Array<() => void> = [];
 
   // App state synced into viewport
   private model: CadModel | null = null;
@@ -1289,32 +1292,173 @@ export class ThreeViewport {
     ctx.restore();
   }
 
+  private endPointerInteraction(pointerId?: number): void {
+    const pid = pointerId ?? this.activePointerId;
+    if (pid !== null) {
+      try {
+        if (this.inputEl.hasPointerCapture(pid)) {
+          this.inputEl.releasePointerCapture(pid);
+        }
+      } catch {
+        // Ignore if capture was already released by the browser
+      }
+    }
+    this.activePointerId = null;
+    this.pointerMode = 'none';
+    this.pointerBtn = -1;
+    this.pointerMoved = false;
+  }
+
   private bindEvents(): void {
     const dom = this.inputEl;
+    const DRAG_THRESHOLD_PX = 6;
 
-    dom.addEventListener('contextmenu', (e) => e.preventDefault());
+    const addListener = <K extends keyof WindowEventMap>(
+      target: EventTarget,
+      type: K | string,
+      listener: EventListenerOrEventListenerObject,
+      options?: boolean | AddEventListenerOptions,
+    ) => {
+      target.addEventListener(type, listener, options);
+      this.cleanupFns.push(() => target.removeEventListener(type, listener, options));
+    };
 
-    dom.addEventListener('pointerdown', (e) => {
-      this.pointerDown = true;
+    // Always block the native browser context menu inside the viewport container
+    addListener(this.container, 'contextmenu', (e) => {
+      e.preventDefault();
+    });
+
+    // Also suppress the native context menu on window while/immediately after an RMB drag
+    // (on Windows Chrome/Edge, releasing RMB after panning outside the canvas fires contextmenu
+    // on whichever sidebar/toolbar element is under the cursor)
+    addListener(
+      window,
+      'contextmenu',
+      (e) => {
+        if (this.pointerBtn === 2 || performance.now() < this.suppressContextMenuUntil) {
+          e.preventDefault();
+          e.stopPropagation();
+        }
+      },
+      true,
+    );
+
+    // Prevent browser middle-click auto-scroll and unwanted native RMB drag selection
+    addListener(dom, 'mousedown', (ev) => {
+      const e = ev as MouseEvent;
+      if (e.button === 1 || e.button === 2) {
+        e.preventDefault();
+      }
+    });
+
+    addListener(dom, 'pointerdown', (ev) => {
+      const e = ev as PointerEvent;
+      if (e.button !== 0 && e.button !== 1 && e.button !== 2) return;
+      if (this.activePointerId !== null && this.activePointerId !== e.pointerId) {
+        this.endPointerInteraction();
+      }
+
+      this.activePointerId = e.pointerId;
       this.pointerBtn = e.button;
+      this.pointerMode = e.button === 0 ? 'orbit' : 'pan';
       this.pointerStartX = e.clientX;
       this.pointerStartY = e.clientY;
       this.pointerLastX = e.clientX;
       this.pointerLastY = e.clientY;
       this.pointerMoved = false;
-      dom.setPointerCapture(e.pointerId);
+
+      if (e.button === 2) {
+        this.suppressContextMenuUntil = performance.now() + 1000;
+      }
+
+      try {
+        dom.setPointerCapture(e.pointerId);
+      } catch {
+        // Window-level listeners still track the drag cleanly
+      }
     });
 
-    dom.addEventListener('pointermove', (e) => {
-      if (!this.pointerDown) {
-        const hits = this.pickAtClient(e.clientX, e.clientY);
-        const topId = hits[0]?.id ?? null;
-        if (topId !== this.hoveredId) {
-          this.hoveredId = topId;
-          this.updateFaceColors();
-          this.needsOverlayRebuild = true;
-          this.callbacks.onHover(topId);
+    // Hover picking while no mouse button is actively dragging
+    addListener(dom, 'pointermove', (ev) => {
+      if (this.activePointerId !== null) return;
+      const e = ev as PointerEvent;
+      const hits = this.pickAtClient(e.clientX, e.clientY);
+      const topId = hits[0]?.id ?? null;
+      if (topId !== this.hoveredId) {
+        this.hoveredId = topId;
+        this.updateFaceColors();
+        this.needsOverlayRebuild = true;
+        this.callbacks.onHover(topId);
+      }
+    });
+
+    addListener(dom, 'pointerleave', () => {
+      if (this.activePointerId !== null) return;
+      if (this.hoveredId !== null) {
+        this.hoveredId = null;
+        this.updateFaceColors();
+        this.needsOverlayRebuild = true;
+        this.callbacks.onHover(null);
+      }
+    });
+
+    // Window-level active drag tracking (survives lostpointercapture and dragging across panels)
+    addListener(window, 'pointermove', (ev) => {
+      const e = ev as PointerEvent;
+      if (this.activePointerId === null || e.pointerId !== this.activePointerId) return;
+
+      // Guard against stuck drags when OS/browser swallows pointerup (e.g. outside window)
+      if (e.pointerType === 'mouse' && e.buttons === 0) {
+        this.endPointerInteraction(e.pointerId);
+        return;
+      }
+
+      // Handle multi-button chords cleanly (e.g. pressing RMB while orbiting with LMB)
+      if (e.pointerType === 'mouse') {
+        const expectedMask = this.pointerBtn === 0 ? 1 : this.pointerBtn === 1 ? 4 : 2;
+        if ((e.buttons & expectedMask) === 0) {
+          if (e.buttons & 2) {
+            this.pointerBtn = 2;
+            this.pointerMode = 'pan';
+            this.pointerMoved = true;
+            this.pointerLastX = e.clientX;
+            this.pointerLastY = e.clientY;
+            this.suppressContextMenuUntil = performance.now() + 500;
+            return;
+          }
+          if (e.buttons & 4) {
+            this.pointerBtn = 1;
+            this.pointerMode = 'pan';
+            this.pointerMoved = true;
+            this.pointerLastX = e.clientX;
+            this.pointerLastY = e.clientY;
+            return;
+          }
+          if (e.buttons & 1) {
+            this.pointerBtn = 0;
+            this.pointerMode = 'orbit';
+            this.pointerMoved = true;
+            this.pointerLastX = e.clientX;
+            this.pointerLastY = e.clientY;
+            return;
+          }
+          this.endPointerInteraction(e.pointerId);
+          return;
         }
+      }
+
+      if (this.pointerBtn === 2) {
+        this.suppressContextMenuUntil = performance.now() + 500;
+      }
+
+      // Deadzone: avoid nudging the 3D camera during quick clicks / right-clicks
+      if (!this.pointerMoved) {
+        if (Math.hypot(e.clientX - this.pointerStartX, e.clientY - this.pointerStartY) < DRAG_THRESHOLD_PX) {
+          return;
+        }
+        this.pointerMoved = true;
+        this.pointerLastX = e.clientX;
+        this.pointerLastY = e.clientY;
         return;
       }
 
@@ -1322,52 +1466,51 @@ export class ThreeViewport {
       const dy = e.clientY - this.pointerLastY;
       this.pointerLastX = e.clientX;
       this.pointerLastY = e.clientY;
+      if (dx === 0 && dy === 0) return;
 
-      if (Math.hypot(e.clientX - this.pointerStartX, e.clientY - this.pointerStartY) > 4) {
-        this.pointerMoved = true;
-      }
-
-      if (this.pointerBtn === 0) {
+      if (this.pointerMode === 'orbit') {
         // Natural inverted vertical orbit (drag down tilts to see top; drag right spins right)
         this.yaw -= dx * 0.0082;
         this.pitch = clamp(this.pitch + dy * 0.0082, -Math.PI / 2, Math.PI / 2);
         this.updateCamera();
-      } else if (this.pointerBtn === 1 || this.pointerBtn === 2) {
-        // Pan in camera plane
-        const panScale = (2 * this.orthoHalfH) / Math.max(1, this.height);
-        const cp = Math.cos(this.pitch);
-        const sp = Math.sin(this.pitch);
-        const cy = Math.cos(this.yaw);
-        const sy = Math.sin(this.yaw);
-        const camRight = new THREE.Vector3(-sy, cy, 0);
-        const camUp = new THREE.Vector3(-sp * cy, -sp * sy, cp);
+      } else if (this.pointerMode === 'pan') {
+        // Pixel-exact pan in active camera plane (both Ortho and Perspective)
+        const h = Math.max(1, this.height);
+        const panScale = this.isOrtho
+          ? (2 * this.orthoHalfH) / h
+          : (2 * this.distance * Math.tan((this.perspCam.fov * Math.PI) / 360)) / h;
+        const cam = this.getActiveCamera();
+        cam.updateMatrixWorld();
+        const camRight = new THREE.Vector3().setFromMatrixColumn(cam.matrixWorld, 0);
+        const camUp = new THREE.Vector3().setFromMatrixColumn(cam.matrixWorld, 1);
         this.target.addScaledVector(camRight, -dx * panScale);
         this.target.addScaledVector(camUp, dy * panScale);
         this.updateCamera();
-        void cp;
       }
     });
 
-    dom.addEventListener('pointerup', (e) => {
-      if (!this.pointerDown) return;
-      this.pointerDown = false;
-      if (dom.hasPointerCapture(e.pointerId)) {
-        dom.releasePointerCapture(e.pointerId);
-      }
+    addListener(window, 'pointerup', (ev) => {
+      const e = ev as PointerEvent;
+      if (this.activePointerId === null || e.pointerId !== this.activePointerId) return;
 
-      if (!this.pointerMoved) {
+      const wasMoved = this.pointerMoved;
+      const btn = this.pointerBtn;
+      if (btn === 2) {
+        this.suppressContextMenuUntil = performance.now() + 450;
+      }
+      this.endPointerInteraction(e.pointerId);
+
+      if (!wasMoved) {
+        const rect = this.container.getBoundingClientRect();
+        const inside =
+          e.clientX >= rect.left
+          && e.clientX <= rect.right
+          && e.clientY >= rect.top
+          && e.clientY <= rect.bottom;
+        if (!inside) return;
+
         const hits = this.pickAtClient(e.clientX, e.clientY);
-        if (this.pointerBtn === 0) {
-          if (hits.length === 0) {
-            this.callbacks.onSelect(null, [], false);
-          } else if (e.shiftKey && hits.length > 1) {
-            const curIdx = hits.findIndex((h) => h.id === this.selectedId);
-            const nextIdx = curIdx >= 0 ? (curIdx + 1) % hits.length : 1;
-            this.callbacks.onSelect(hits[nextIdx].id, hits, true);
-          } else {
-            this.callbacks.onSelect(hits[0].id, hits, false);
-          }
-        } else if (this.pointerBtn === 2) {
+        if (btn === 2 || (btn === 0 && e.ctrlKey)) {
           let activeId: string | null = hits[0]?.id ?? null;
           if (e.shiftKey && hits.length > 1) {
             const curIdx = hits.findIndex((h) => h.id === this.selectedId);
@@ -1381,13 +1524,45 @@ export class ThreeViewport {
             activeId,
             shiftKey: e.shiftKey,
           });
+        } else if (btn === 0) {
+          if (hits.length === 0) {
+            this.callbacks.onSelect(null, [], false);
+          } else if (e.shiftKey && hits.length > 1) {
+            const curIdx = hits.findIndex((h) => h.id === this.selectedId);
+            const nextIdx = curIdx >= 0 ? (curIdx + 1) % hits.length : 1;
+            this.callbacks.onSelect(hits[nextIdx].id, hits, true);
+          } else {
+            this.callbacks.onSelect(hits[0].id, hits, false);
+          }
         }
       }
     });
 
-    dom.addEventListener(
+    addListener(window, 'pointercancel', (ev) => {
+      const e = ev as PointerEvent;
+      if (this.activePointerId !== null && e.pointerId === this.activePointerId) {
+        this.endPointerInteraction(e.pointerId);
+      }
+    });
+
+    addListener(dom, 'lostpointercapture', (ev) => {
+      const e = ev as PointerEvent;
+      if (this.activePointerId !== null && e.pointerId === this.activePointerId && e.buttons === 0) {
+        this.endPointerInteraction(e.pointerId);
+      }
+    });
+
+    addListener(window, 'blur', () => {
+      if (this.activePointerId !== null) {
+        this.endPointerInteraction();
+      }
+    });
+
+    addListener(
+      dom,
       'wheel',
-      (e) => {
+      (ev) => {
+        const e = ev as WheelEvent;
         e.preventDefault();
         const factor = e.deltaY > 0 ? 1.11 : 0.9;
         const minH = this.model ? Math.max(1.5, this.model.diag * 0.06) : 2;
@@ -1407,12 +1582,11 @@ export class ThreeViewport {
     const dpr = Math.min(window.devicePixelRatio || 1, 2);
 
     if (this.renderer) {
+      this.renderer.setPixelRatio(dpr);
       this.renderer.setSize(this.width, this.height, false);
     }
     this.overlayCanvas.width = Math.floor(this.width * dpr);
     this.overlayCanvas.height = Math.floor(this.height * dpr);
-    this.overlayCanvas.style.width = `${this.width}px`;
-    this.overlayCanvas.style.height = `${this.height}px`;
     this.updateCamera();
   }
 
@@ -1437,6 +1611,9 @@ export class ThreeViewport {
     this.destroyed = true;
     cancelAnimationFrame(this.rafId);
     this.resizeObserver.disconnect();
+    this.endPointerInteraction();
+    for (const fn of this.cleanupFns) fn();
+    this.cleanupFns = [];
     disposeGroup(this.modelGroup);
     disposeGroup(this.centerlineGroup);
     disposeGroup(this.zoneGroup);
