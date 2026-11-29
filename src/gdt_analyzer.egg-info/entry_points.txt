@@ -1,0 +1,2 @@
+[console_scripts]
+gdt-analyzer = ui.main_window:main

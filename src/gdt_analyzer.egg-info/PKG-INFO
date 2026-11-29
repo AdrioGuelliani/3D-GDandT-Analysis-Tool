@@ -1,0 +1,69 @@
+Metadata-Version: 2.4
+Name: gdt-analyzer
+Version: 0.1.0
+Summary: Standalone 3D GD&T tolerance analysis and ISO GPS tolerance zone visualization
+Author: GD&T Analyzer Contributors
+License: MIT
+Requires-Python: >=3.11
+Description-Content-Type: text/markdown
+Requires-Dist: cadquery-ocp>=7.7.0
+Requires-Dist: PySide6>=6.6.0
+Requires-Dist: pyvista>=0.43.0
+Requires-Dist: pyvistaqt>=0.11.0
+Requires-Dist: numpy>=1.26.0
+Requires-Dist: scipy>=1.12.0
+Provides-Extra: dev
+Requires-Dist: pytest>=8.0.0; extra == "dev"
+Requires-Dist: pytest-qt>=4.4.0; extra == "dev"
+Requires-Dist: ruff>=0.4.0; extra == "dev"
+
+# Standalone 3D-GD&T-Toleranzanalyse & Zonen-Visualisierung
+
+Standalone-Desktop-Anwendung in Python zur normkonformen 3D-Form- und Lagetoleranzanalyse (ISO GPS / ISO 1101 / ISO 5459) sowie 3D-Visualisierung eindeutig bestimmter Toleranzzonen und Abweichungsberechnung mittels Small Displacement Torsors (SDT).
+
+## Projektstruktur
+
+```text
+gdt-analyzer/
+├── pyproject.toml                 # Projektkonfiguration, Abhängigkeiten, pytest/ruff
+├── requirements.txt               # Direkte pip-Abhängigkeiten
+├── data/
+│   └── sample_models/             # Generierte STEP-Testmodelle (aufnahmestift.step)
+├── scripts/
+│   └── generate_test_pin.py       # Parametrische Erzeugung von Bauteil 1 (Aufnahmestift) via OCP
+├── src/
+│   ├── cad/
+│   │   └── step_loader.py         # STEP-Import, analytische Grundkörper-Zerlegung, Triangulierung
+│   ├── gdt/
+│   │   ├── models.py              # Datenklassen (GeometricFeature, Datum, DRF, ToleranceSpec, ValidationResult)
+│   │   ├── dof_validator.py       # ISO-5459 / TTRS 6-DOF-Regel-Engine & Zonen-Freigabe
+│   │   └── zone_generator.py      # Bedingte 3D-Toleranzzonen-Erzeugung (PyVista)
+│   ├── solver/
+│   │   └── sdt_solver.py          # Small Displacement Torsors (Worst-Case & Monte-Carlo)
+│   └── ui/
+│       └── main_window.py         # PySide6-Oberfläche & PyVistaQt-3D-Viewer
+└── tests/
+    └── test_generate_test_pin.py  # Tests für das generierte STEP-Referenzmodell
+```
+
+## Einrichtung
+
+```bash
+python3 -m venv .venv
+source .venv/bin/activate
+pip install -e ".[dev]"
+```
+
+## Test-Geometrie erzeugen (Schritt 2)
+
+```bash
+python scripts/generate_test_pin.py
+```
+
+Erzeugt das STEP-Modell des Aufnahmestifts unter `data/sample_models/aufnahmestift.step` und gibt eine Übersicht aller extrahierbaren analytischen sowie gesperrten Flächen aus.
+
+## Tests ausführen
+
+```bash
+pytest
+```

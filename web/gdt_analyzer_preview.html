@@ -1,0 +1,1776 @@
+<!DOCTYPE html>
+<html lang="de">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>3D GD&amp;T Toleranzanalyse (DIN EN ISO)</title>
+  <script src="https://www.gstatic.com/antigravity/web/dev/tailwindcss.min.js"></script>
+  <style>
+    * { box-sizing: border-box; }
+    body { margin: 0; padding: 0; overflow-x: hidden; }
+    .canvas-grab { cursor: default; }
+    .canvas-grab:active { cursor: default; }
+    input[type="number"], select, input[type="text"] {
+      background-color: var(--content);
+      color: var(--foreground);
+      border: 1px solid var(--border);
+    }
+    input[type="number"]:focus, select:focus, input[type="text"]:focus {
+      outline: 2px solid var(--primary);
+      outline-offset: -1px;
+    }
+    .tab-btn[data-active="true"] {
+      border-bottom: 2px solid var(--primary);
+      color: var(--foreground);
+      font-weight: 600;
+    }
+    .tab-btn[data-active="false"] {
+      border-bottom: 2px solid transparent;
+      color: var(--muted-foreground);
+    }
+    .dof-pill[data-locked="true"] {
+      background-color: color-mix(in srgb, var(--success) 20%, transparent);
+      border-color: var(--success);
+      color: var(--success);
+    }
+    .dof-pill[data-locked="false"] {
+      background-color: var(--content);
+      border-color: var(--border);
+      color: var(--muted-foreground);
+    }
+    /* Authentic DIN EN ISO 1101 Feature Control Frame (Toleranzrahmen) */
+    .din-fcf {
+      display: inline-flex;
+      align-items: stretch;
+      border: 1.5px solid var(--foreground);
+      background-color: var(--card);
+      color: var(--foreground);
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-weight: 600;
+      line-height: 1;
+    }
+    .din-fcf > span {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      padding: 3px 6px;
+      border-right: 1.5px solid var(--foreground);
+    }
+    .din-fcf > span:last-child { border-right: none; }
+    .din-datum-badge {
+      display: inline-flex;
+      align-items: center;
+      gap: 0;
+      vertical-align: middle;
+    }
+  </style>
+</head>
+<body class="bg-[var(--background)] text-[var(--foreground)] antialiased min-h-screen flex flex-col text-xs">
+
+  <!-- Top Toolbar -->
+  <header class="bg-[var(--card)] border-b border-[var(--border)] px-3 py-2 flex flex-wrap items-center gap-2 shrink-0">
+    <div class="flex items-center gap-2 mr-2">
+      <span class="font-semibold text-sm tracking-tight">3D GD&amp;T Analyzer</span>
+      <span class="px-1.5 py-0.5 rounded text-xs bg-[var(--content)] border border-[var(--border)] text-[var(--muted-foreground)] font-mono">aufnahmestift.step</span>
+    </div>
+    <div class="flex flex-wrap items-center gap-1.5">
+      <button id="btn-demo" class="px-2.5 py-1 rounded font-medium bg-[var(--primary)] text-[var(--primary-foreground)] hover:opacity-90 transition cursor-pointer">
+        Demo: Stift + Zonen + SDT
+      </button>
+      <button id="btn-reset-gdt" class="px-2 py-1 rounded bg-[var(--content)] border border-[var(--border)] hover:border-[var(--primary)] transition cursor-pointer">
+        Leeren
+      </button>
+      <span class="w-px h-4 bg-[var(--border)] mx-0.5 hidden sm:inline-block"></span>
+      <button data-view="iso" class="view-btn px-2 py-1 rounded bg-[var(--content)] border border-[var(--border)] hover:border-[var(--primary)] transition cursor-pointer">Iso</button>
+      <button data-view="front" class="view-btn px-2 py-1 rounded bg-[var(--content)] border border-[var(--border)] hover:border-[var(--primary)] transition cursor-pointer">Front</button>
+      <button data-view="top" class="view-btn px-2 py-1 rounded bg-[var(--content)] border border-[var(--border)] hover:border-[var(--primary)] transition cursor-pointer">Oben</button>
+      <button data-view="right" class="view-btn px-2 py-1 rounded bg-[var(--content)] border border-[var(--border)] hover:border-[var(--primary)] transition cursor-pointer">Rechts</button>
+      <span class="w-px h-4 bg-[var(--border)] mx-0.5 hidden sm:inline-block"></span>
+      <button id="btn-edges" data-on="false" class="px-2 py-1 rounded bg-[var(--content)] border border-[var(--border)] hover:border-[var(--primary)] transition cursor-pointer">Netz-Kanten</button>
+      <button id="btn-xray" data-on="true" class="px-2 py-1 rounded bg-[var(--content)] border border-[var(--primary)] text-[var(--primary)] font-medium transition cursor-pointer">Transparent</button>
+      <button id="btn-centerlines" data-on="true" class="px-2 py-1 rounded bg-[var(--content)] border border-[var(--primary)] text-[var(--primary)] font-medium transition cursor-pointer" title="Abgeleitete Mittellinien als Strichpunktlinie (DIN ISO 128-24 Typ 04.1)">Mittellinien</button>
+      <button id="btn-datums" data-on="true" class="px-2 py-1 rounded bg-[var(--content)] border border-[var(--primary)] text-[var(--primary)] font-medium transition cursor-pointer" title="Bezugssymbole nach DIN EN ISO 5459">Bezugssymbole</button>
+      <button id="btn-fcf3d" data-on="true" class="px-2 py-1 rounded bg-[var(--content)] border border-[var(--primary)] text-[var(--primary)] font-medium transition cursor-pointer" title="Toleranzrahmen nach DIN EN ISO 1101 im 3D-Modell">Toleranzrahmen</button>
+    </div>
+  </header>
+
+  <!-- Main 3-Column Workbench -->
+  <main class="flex-1 grid grid-cols-1 lg:grid-cols-12 gap-2 p-2 min-w-0">
+
+    <!-- Left: Feature Tree -->
+    <aside class="lg:col-span-3 bg-[var(--card)] border border-[var(--border)] rounded-lg flex flex-col min-w-0 max-h-[340px] lg:max-h-[calc(100vh-92px)]">
+      <div class="p-2.5 border-b border-[var(--border)] space-y-1.5 shrink-0">
+        <div class="flex items-center justify-between">
+          <span class="font-semibold text-xs">CAD-Flächen (B-Rep)</span>
+          <span class="text-[var(--muted-foreground)] font-mono">11 analyt. · 2 gesperrt</span>
+        </div>
+        <input id="tree-filter" type="text" placeholder="Filtern (z. B. F009, Kegel, Zylinder)..." class="w-full px-2 py-1 rounded text-xs" />
+      </div>
+      <div id="feature-list" class="overflow-y-auto p-1.5 space-y-0.5 flex-1"></div>
+    </aside>
+
+    <!-- Center: 3D Viewport -->
+    <section class="lg:col-span-5 bg-[var(--card)] border border-[var(--border)] rounded-lg flex flex-col relative min-h-[380px] lg:min-h-[calc(100vh-92px)] overflow-hidden">
+      <canvas id="viewport" class="w-full h-full flex-1 block canvas-grab"></canvas>
+      <!-- Viewport HUD -->
+      <div class="absolute top-2.5 left-2.5 pointer-events-none flex flex-col gap-1">
+        <div id="hud-selection" class="px-2 py-1 rounded bg-[var(--card)]/90 border border-[var(--border)] text-xs font-mono">
+          Klick auf 3D-Fläche zur Auswahl · Ziehen = Drehen · Rad = Zoom
+        </div>
+      </div>
+      <div id="hud-toast" class="hidden absolute bottom-3 left-1/2 -translate-x-1/2 px-3 py-1.5 rounded-md border text-xs font-medium shadow-md max-w-[90%] text-center"></div>
+      <div class="absolute bottom-2.5 right-2.5 pointer-events-none flex flex-wrap items-center gap-2 px-2 py-1 rounded bg-[var(--card)]/85 border border-[var(--border)] text-xs text-[var(--muted-foreground)]">
+        <span class="inline-flex items-center gap-1"><span class="w-2 h-2 rounded-full bg-emerald-500 inline-block"></span>Form</span>
+        <span class="inline-flex items-center gap-1"><span class="w-2 h-2 rounded-full bg-amber-400 inline-block"></span>Richtung</span>
+        <span class="inline-flex items-center gap-1"><span class="w-2 h-2 rounded-full bg-rose-500 inline-block"></span>Lage</span>
+        <span class="inline-flex items-center gap-1 font-mono"><span class="text-rose-400">—·—</span>Mittellinie</span>
+      </div>
+    </section>
+
+    <!-- Right: Properties / GD&T / Solver Tabs -->
+    <aside class="lg:col-span-4 bg-[var(--card)] border border-[var(--border)] rounded-lg flex flex-col min-w-0 lg:max-h-[calc(100vh-92px)]">
+      <div class="flex border-b border-[var(--border)] px-2 pt-1 gap-1 overflow-x-auto whitespace-nowrap shrink-0">
+        <button data-tab="props" data-active="false" class="tab-btn px-3 py-2 text-xs cursor-pointer">Eigenschaften</button>
+        <button data-tab="gdt" data-active="true" class="tab-btn px-3 py-2 text-xs cursor-pointer">Bezüge / GD&amp;T</button>
+        <button data-tab="solver" data-active="false" class="tab-btn px-3 py-2 text-xs cursor-pointer">Solver (SDT)</button>
+      </div>
+
+      <!-- TAB 1: Properties -->
+      <div id="tab-props" class="hidden p-3 overflow-y-auto space-y-3 flex-1">
+        <div id="props-content" class="text-[var(--muted-foreground)]">
+          Wähle eine Fläche im 3D-Viewer oder in der linken B-Rep-Liste aus, um die analytischen Grundkörper-Parameter anzuzeigen.
+        </div>
+      </div>
+
+      <!-- TAB 2: DRF & GD&T -->
+      <div id="tab-gdt" class="p-3 overflow-y-auto space-y-3 flex-1">
+        <!-- DRF Box -->
+        <div class="bg-[var(--content)] border border-[var(--border)] rounded-md p-2.5 space-y-2">
+          <div class="flex items-center justify-between">
+            <span class="font-semibold">Bezugssystem (DIN EN ISO 5459)</span>
+            <span id="drf-rank" class="font-mono text-[var(--muted-foreground)]">Rang 0/6</span>
+          </div>
+          <div class="space-y-1.5">
+            <div class="grid grid-cols-12 gap-1.5 items-center">
+              <label class="col-span-4 flex items-center gap-1.5 text-[var(--muted-foreground)]"><span>Primär</span><span id="lbl-sym-A"></span></label>
+              <select id="datum-A" class="col-span-6 px-1.5 py-1 rounded text-xs"></select>
+              <button data-assign-datum="A" class="col-span-2 px-1.5 py-1 rounded bg-[var(--card)] border border-[var(--border)] hover:border-[var(--primary)] cursor-pointer" title="Aktuelle 3D-Auswahl zuweisen">← 3D</button>
+            </div>
+            <div class="grid grid-cols-12 gap-1.5 items-center">
+              <label class="col-span-4 flex items-center gap-1.5 text-[var(--muted-foreground)]"><span>Sekundär</span><span id="lbl-sym-B"></span></label>
+              <select id="datum-B" class="col-span-6 px-1.5 py-1 rounded text-xs"></select>
+              <button data-assign-datum="B" class="col-span-2 px-1.5 py-1 rounded bg-[var(--card)] border border-[var(--border)] hover:border-[var(--primary)] cursor-pointer" title="Aktuelle 3D-Auswahl zuweisen">← 3D</button>
+            </div>
+            <div class="grid grid-cols-12 gap-1.5 items-center">
+              <label class="col-span-4 flex items-center gap-1.5 text-[var(--muted-foreground)]"><span>Tertiär</span><span id="lbl-sym-C"></span></label>
+              <select id="datum-C" class="col-span-6 px-1.5 py-1 rounded text-xs"></select>
+              <button data-assign-datum="C" class="col-span-2 px-1.5 py-1 rounded bg-[var(--card)] border border-[var(--border)] hover:border-[var(--primary)] cursor-pointer" title="Aktuelle 3D-Auswahl zuweisen">← 3D</button>
+            </div>
+          </div>
+          <div class="grid grid-cols-6 gap-1 pt-1" id="dof-pills">
+            <span data-dof="Tx" data-locked="false" class="dof-pill text-center py-0.5 rounded border font-mono">Tx</span>
+            <span data-dof="Ty" data-locked="false" class="dof-pill text-center py-0.5 rounded border font-mono">Ty</span>
+            <span data-dof="Tz" data-locked="false" class="dof-pill text-center py-0.5 rounded border font-mono">Tz</span>
+            <span data-dof="Rx" data-locked="false" class="dof-pill text-center py-0.5 rounded border font-mono">Rx</span>
+            <span data-dof="Ry" data-locked="false" class="dof-pill text-center py-0.5 rounded border font-mono">Ry</span>
+            <span data-dof="Rz" data-locked="false" class="dof-pill text-center py-0.5 rounded border font-mono">Rz</span>
+          </div>
+          <div id="drf-warnings" class="hidden text-xs text-[var(--warning)]"></div>
+        </div>
+
+        <!-- New Tolerance Box -->
+        <div class="bg-[var(--content)] border border-[var(--border)] rounded-md p-2.5 space-y-2">
+          <div class="flex items-center justify-between gap-2">
+            <span class="font-semibold">Form-/Lagetoleranz (DIN EN ISO 1101)</span>
+            <div id="fcf-live-preview"></div>
+          </div>
+          <div class="grid grid-cols-12 gap-1.5 items-center">
+            <label class="col-span-3 text-[var(--muted-foreground)]">Zielfläche:</label>
+            <select id="tol-target" class="col-span-7 px-1.5 py-1 rounded text-xs"></select>
+            <button id="btn-assign-target" class="col-span-2 px-1.5 py-1 rounded bg-[var(--card)] border border-[var(--border)] hover:border-[var(--primary)] cursor-pointer">← 3D</button>
+          </div>
+          <div class="grid grid-cols-12 gap-1.5 items-center">
+            <label class="col-span-3 text-[var(--muted-foreground)]">Toleranzart:</label>
+            <select id="tol-type" class="col-span-9 px-1.5 py-1 rounded text-xs">
+              <option value="flatness">⏥  Ebenheit (Form)</option>
+              <option value="cylindricity">⌭  Zylindrizität (Form)</option>
+              <option value="parallelism">∥  Parallelität (Richtung)</option>
+              <option value="perpendicularity">⊥  Rechtwinkligkeit (Richtung)</option>
+              <option value="angularity">∠  Neigung (Richtung)</option>
+              <option value="position">⌖  Position (Lage)</option>
+              <option value="coaxiality">◎  Koaxialität (Lage)</option>
+            </select>
+          </div>
+          <div class="grid grid-cols-12 gap-1.5 items-center">
+            <label class="col-span-3 text-[var(--muted-foreground)]">Wert t (mm):</label>
+            <input id="tol-val" type="number" step="0.001" min="0.0005" max="1.0" value="0.010" class="col-span-4 px-1.5 py-1 rounded font-mono text-xs" />
+            <label class="col-span-2 text-right text-[var(--muted-foreground)]">DRF:</label>
+            <select id="tol-drf" class="col-span-3 px-1.5 py-1 rounded text-xs">
+              <option value="NONE">Kein Bezug</option>
+              <option value="A">A</option>
+              <option value="B">B</option>
+              <option value="A|B">A|B</option>
+              <option value="A|B|C">A|B|C</option>
+            </select>
+          </div>
+          <div id="tol-preview" class="p-2 rounded border text-xs leading-snug"></div>
+          <button id="btn-add-tol" class="w-full py-1.5 rounded font-medium bg-[var(--primary)] text-[var(--primary-foreground)] hover:opacity-90 transition cursor-pointer">
+            Toleranz hinzufügen
+          </button>
+        </div>
+
+        <!-- Defined Tolerances & Exaggeration -->
+        <div class="bg-[var(--content)] border border-[var(--border)] rounded-md p-2.5 space-y-2">
+          <div class="flex items-center justify-between gap-2">
+            <span class="font-semibold">Toleranzrahmen &amp; 3D-Zonen</span>
+            <label class="flex items-center gap-1.5 text-[var(--muted-foreground)]">
+              Überhöhung
+              <input id="scale-slider" type="range" min="10" max="200" step="5" value="50" class="w-20 accent-[var(--primary)]" />
+              <span id="scale-label" class="font-mono text-[var(--foreground)] w-8 text-right">50x</span>
+            </label>
+          </div>
+          <div class="overflow-x-auto">
+            <table class="w-full text-left border-collapse">
+              <thead>
+                <tr class="border-b border-[var(--border)] text-[var(--muted-foreground)]">
+                  <th class="py-1 pr-1">3D</th>
+                  <th class="py-1 pr-1">Fläche</th>
+                  <th class="py-1 pr-1">Toleranzrahmen (DIN 1101)</th>
+                  <th class="py-1 pr-1">Status</th>
+                  <th class="py-1 text-right"></th>
+                </tr>
+              </thead>
+              <tbody id="tol-table-body"></tbody>
+            </table>
+          </div>
+          <div id="tol-detail-msg" class="text-[var(--muted-foreground)] text-xs min-h-[2.2em] pt-1 border-t border-[var(--border)]">
+            Klick auf eine Zeile zeigt die ISO-GPS-Prüfmeldung.
+          </div>
+        </div>
+      </div>
+
+      <!-- TAB 3: SDT Solver -->
+      <div id="tab-solver" class="hidden p-3 overflow-y-auto space-y-3 flex-1">
+        <!-- Solver Inputs -->
+        <div class="bg-[var(--content)] border border-[var(--border)] rounded-md p-2.5 space-y-2">
+          <div class="flex items-center justify-between">
+            <span class="font-semibold">Messpunkt &amp; SDT-Parameter</span>
+            <div class="flex gap-1">
+              <button data-probe="0,0,61" class="probe-preset px-1.5 py-0.5 rounded bg-[var(--card)] border border-[var(--border)] hover:border-[var(--primary)] cursor-pointer">Zentrum Z=61</button>
+              <button data-probe="15,0,61" class="probe-preset px-1.5 py-0.5 rounded bg-[var(--card)] border border-[var(--border)] hover:border-[var(--primary)] cursor-pointer">Rand R=15</button>
+            </div>
+          </div>
+          <div class="grid grid-cols-3 gap-1.5">
+            <label class="space-y-0.5">
+              <span class="text-[var(--muted-foreground)] block">Ziel X (mm)</span>
+              <input id="probe-x" type="number" step="1" value="15" class="w-full px-1.5 py-1 rounded font-mono" />
+            </label>
+            <label class="space-y-0.5">
+              <span class="text-[var(--muted-foreground)] block">Ziel Y (mm)</span>
+              <input id="probe-y" type="number" step="1" value="0" class="w-full px-1.5 py-1 rounded font-mono" />
+            </label>
+            <label class="space-y-0.5">
+              <span class="text-[var(--muted-foreground)] block">Ziel Z (mm)</span>
+              <input id="probe-z" type="number" step="1" value="61" class="w-full px-1.5 py-1 rounded font-mono" />
+            </label>
+          </div>
+          <div class="grid grid-cols-2 gap-1.5">
+            <label class="space-y-0.5">
+              <span class="text-[var(--muted-foreground)] block">Auswerterichtung</span>
+              <select id="eval-dir" class="w-full px-1.5 py-1 rounded">
+                <option value="0,0,1">Axial +Z (Höhenversatz Δz)</option>
+                <option value="1,0,0">Radial +X (Δx)</option>
+                <option value="0,1,0">Radial +Y (Δy)</option>
+              </select>
+            </label>
+            <label class="space-y-0.5">
+              <span class="text-[var(--muted-foreground)] block">Monte-Carlo-Verteilung</span>
+              <select id="mc-mode" class="w-full px-1.5 py-1 rounded">
+                <option value="gaussian">Normalverteilt (3σ = t/2)</option>
+                <option value="uniform">Gleichverteilt in Zone</option>
+              </select>
+            </label>
+          </div>
+          <div class="grid grid-cols-3 gap-1.5">
+            <label class="space-y-0.5">
+              <span class="text-[var(--muted-foreground)] block">Samples N</span>
+              <input id="mc-n" type="number" min="1000" max="50000" step="1000" value="12000" class="w-full px-1.5 py-1 rounded font-mono" />
+            </label>
+            <label class="space-y-0.5">
+              <span class="text-[var(--muted-foreground)] block">Prüfteil T (mm)</span>
+              <input id="wp-tol" type="number" step="0.005" min="0.005" value="0.050" class="w-full px-1.5 py-1 rounded font-mono" />
+            </label>
+            <label class="space-y-0.5">
+              <span class="text-[var(--muted-foreground)] block">Messuhr u (mm)</span>
+              <input id="gauge-u" type="number" step="0.0005" min="0" value="0.001" class="w-full px-1.5 py-1 rounded font-mono" />
+            </label>
+          </div>
+          <label class="flex items-center gap-2 cursor-pointer pt-0.5">
+            <input id="cone-coupling" type="checkbox" checked class="accent-[var(--primary)]" />
+            <span>Kegelkontakt-Kopplung aktivieren (Δz = Δr / tan α)</span>
+          </label>
+          <button id="btn-run-sdt" class="w-full py-1.5 rounded font-medium bg-[var(--primary)] text-[var(--primary-foreground)] hover:opacity-90 transition cursor-pointer">
+            SDT-Analyse berechnen (Worst-Case &amp; Monte-Carlo)
+          </button>
+        </div>
+
+        <!-- KPIs -->
+        <div id="solver-kpis" class="grid grid-cols-2 gap-2"></div>
+
+        <!-- Golden Rule -->
+        <div id="golden-rule-box" class="p-2.5 rounded-md border text-xs"></div>
+
+        <!-- Histogram -->
+        <div class="bg-[var(--content)] border border-[var(--border)] rounded-md p-2.5 space-y-1">
+          <div class="flex items-center justify-between">
+            <span class="font-semibold">Monte-Carlo Verteilung (Linearversatz)</span>
+            <span id="hist-meta" class="font-mono text-[var(--muted-foreground)]"></span>
+          </div>
+          <canvas id="hist-canvas" class="w-full h-28 block"></canvas>
+        </div>
+
+        <!-- Contributors -->
+        <div class="bg-[var(--content)] border border-[var(--border)] rounded-md p-2.5 space-y-1.5">
+          <span class="font-semibold block">Sensitivität &amp; Hauptverursacher</span>
+          <div class="overflow-x-auto">
+            <table class="w-full text-left border-collapse">
+              <thead>
+                <tr class="border-b border-[var(--border)] text-[var(--muted-foreground)]">
+                  <th class="py-1 pr-1">Element</th>
+                  <th class="py-1 pr-1">Symbol</th>
+                  <th class="py-1 pr-1 font-mono">WC (±µm)</th>
+                  <th class="py-1 pr-1 font-mono">Kipp (mrad)</th>
+                  <th class="py-1">Varianz-Anteil</th>
+                </tr>
+              </thead>
+              <tbody id="contrib-body"></tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+    </aside>
+  </main>
+
+  <!-- Statusbar -->
+  <footer class="bg-[var(--card)] border-t border-[var(--border)] px-3 py-1 flex items-center justify-between text-xs text-[var(--muted-foreground)] shrink-0">
+    <span id="status-msg">Bereit.</span>
+    <span class="font-mono">DIN ISO 128-24 · DIN EN ISO 5459 · DIN EN ISO 1101 · SDT</span>
+  </footer>
+
+<script>
+// =============================================================================
+// 1. GERMAN TECHNICAL DRAWING SYMBOLS (DIN EN ISO 1101 / 5459 / 7083 / 128-24)
+// =============================================================================
+function svgTolSymbol(type, size = 14) {
+  const s = `width="${size}" height="${size}" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round"`;
+  switch (type) {
+    case "flatness":
+      return `<svg ${s}><polygon points="1.5,11.5 5.2,4.5 14.5,4.5 10.8,11.5" /></svg>`;
+    case "cylindricity":
+      return `<svg ${s}><line x1="2.2" y1="13" x2="6.2" y2="3" /><line x1="9.8" y1="13" x2="13.8" y2="3" /><circle cx="8" cy="8" r="3.4" /></svg>`;
+    case "parallelism":
+      return `<svg ${s}><line x1="3" y1="13" x2="7.5" y2="3" /><line x1="8.5" y1="13" x2="13" y2="3" /></svg>`;
+    case "perpendicularity":
+      return `<svg ${s}><line x1="2" y1="13" x2="14" y2="13" /><line x1="8" y1="13" x2="8" y2="2.5" /></svg>`;
+    case "angularity":
+      return `<svg ${s}><polyline points="13.5,12.5 2.5,12.5 12.5,3.5" /></svg>`;
+    case "position":
+      return `<svg ${s}><circle cx="8" cy="8" r="4.3" /><line x1="1.5" y1="8" x2="14.5" y2="8" /><line x1="8" y1="1.5" x2="8" y2="14.5" /></svg>`;
+    case "coaxiality":
+      return `<svg ${s}><circle cx="8" cy="8" r="5.5" /><circle cx="8" cy="8" r="2.6" /></svg>`;
+    default:
+      return `<span>?</span>`;
+  }
+}
+
+// DIN EN ISO 5459 Datum Badge SVG (filled triangle + leader + square frame [A])
+function svgDatumBadge(letter) {
+  return `<span class="din-datum-badge" title="Bezug ${letter} (DIN EN ISO 5459)">
+    <svg width="34" height="17" viewBox="0 0 34 17" fill="none" xmlns="http://www.w3.org/2000/svg">
+      <polygon points="1,2.5 1,14.5 8,8.5" fill="currentColor"/>
+      <line x1="8" y1="8.5" x2="15" y2="8.5" stroke="currentColor" stroke-width="1.3"/>
+      <rect x="15" y="1.2" width="16.5" height="14.6" fill="var(--card)" stroke="currentColor" stroke-width="1.4"/>
+      <text x="23.25" y="12.2" text-anchor="middle" fill="currentColor" font-family="ui-monospace, monospace" font-size="10.5" font-weight="700">${letter}</text>
+    </svg>
+  </span>`;
+}
+
+// Draw crisp DIN EN ISO 1101 symbol directly on Canvas 2D at (cx, cy)
+function drawCanvasTolSymbol(ctx, type, cx, cy, r = 5.5) {
+  ctx.save();
+  ctx.lineWidth = 1.4;
+  ctx.lineCap = "round";
+  ctx.lineJoin = "round";
+  ctx.beginPath();
+  if (type === "flatness") {
+    ctx.moveTo(cx - r, cy + r*0.55);
+    ctx.lineTo(cx - r*0.35, cy - r*0.55);
+    ctx.lineTo(cx + r, cy - r*0.55);
+    ctx.lineTo(cx + r*0.35, cy + r*0.55);
+    ctx.closePath();
+  } else if (type === "cylindricity") {
+    ctx.moveTo(cx - r*0.9, cy + r*0.85); ctx.lineTo(cx - r*0.25, cy - r*0.85);
+    ctx.moveTo(cx + r*0.25, cy + r*0.85); ctx.lineTo(cx + r*0.9, cy - r*0.85);
+    ctx.stroke();
+    ctx.beginPath();
+    ctx.arc(cx, cy, r*0.52, 0, Math.PI * 2);
+  } else if (type === "parallelism") {
+    ctx.moveTo(cx - r*0.7, cy + r*0.85); ctx.lineTo(cx - r*0.05, cy - r*0.85);
+    ctx.moveTo(cx + r*0.05, cy + r*0.85); ctx.lineTo(cx + r*0.7, cy - r*0.85);
+  } else if (type === "perpendicularity") {
+    ctx.moveTo(cx - r*0.9, cy + r*0.8); ctx.lineTo(cx + r*0.9, cy + r*0.8);
+    ctx.moveTo(cx, cy + r*0.8); ctx.lineTo(cx, cy - r*0.85);
+  } else if (type === "angularity") {
+    ctx.moveTo(cx + r*0.85, cy + r*0.75);
+    ctx.lineTo(cx - r*0.85, cy + r*0.75);
+    ctx.lineTo(cx + r*0.75, cy - r*0.75);
+  } else if (type === "position") {
+    ctx.arc(cx, cy, r*0.62, 0, Math.PI * 2);
+    ctx.moveTo(cx - r, cy); ctx.lineTo(cx + r, cy);
+    ctx.moveTo(cx, cy - r); ctx.lineTo(cx, cy + r);
+  } else if (type === "coaxiality") {
+    ctx.arc(cx, cy, r*0.85, 0, Math.PI * 2);
+    ctx.stroke();
+    ctx.beginPath();
+    ctx.arc(cx, cy, r*0.42, 0, Math.PI * 2);
+  }
+  ctx.stroke();
+  ctx.restore();
+}
+
+function usesDiameterZone(tolType, featType) {
+  if (tolType === "coaxiality") return true;
+  if (featType === "cylinder" && ["position", "parallelism", "perpendicularity", "angularity"].includes(tolType)) {
+    return true;
+  }
+  return false;
+}
+
+function formatDinDecimal(val) {
+  if (!Number.isFinite(val)) return "—";
+  const decimals = Math.abs(val * 1000 - Math.round(val * 1000)) > 1e-4 ? 4 : 3;
+  return val.toFixed(decimals).replace(".", ",");
+}
+
+function htmlFcfFrame(spec, feature) {
+  const prefix = feature && usesDiameterZone(spec.type, feature.type) ? "⌀" : "";
+  const valStr = `${prefix}${formatDinDecimal(spec.value)}`;
+  const datums = spec.drfMode && spec.drfMode !== "NONE" ? spec.drfMode.split("|") : [];
+  return `<span class="din-fcf" title="Toleranzrahmen (DIN EN ISO 1101)">
+    <span>${svgTolSymbol(spec.type, 13)}</span>
+    <span>${valStr}</span>
+    ${datums.map(d => `<span>${d}</span>`).join("")}
+  </span>`;
+}
+
+// =============================================================================
+// 2. EXACT ANALYTICAL GEOMETRY OF AUFNAHMESTIFT (Bauteil 1, mm, Z-axis)
+// =============================================================================
+const FEATURES = [
+  { id:"F001", name:"F001 – Ebene (Z=0.0)", type:"plane", sel:true, origin:[0,0,0], axis:[0,0,-1], radius:null, radiusEnd:null, halfAngleDeg:null, length:null, area:254.47, bbox:[-9,-9,0,9,9,0] },
+  { id:"F002", name:"F002 – Kegel (45.0°, ø20.0)", type:"cone", sel:true, origin:[0,0,0], axis:[0,0,1], radius:9.0, radiusEnd:10.0, halfAngleDeg:45.0, length:1.0, area:84.42, bbox:[-10,-10,0,10,10,1] },
+  { id:"F003", name:"F003 – Zylinder (ø20.0, Außen)", type:"cylinder", sel:true, origin:[0,0,1], axis:[0,0,1], radius:10.0, radiusEnd:null, halfAngleDeg:null, length:22.2, area:1394.87, bbox:[-10,-10,1,10,10,23.2] },
+  { id:"F004", name:"F004 – Torus [gesperrt]", type:"torus", sel:false, origin:[0,0,24.1], axis:null, radius:null, radiusEnd:null, halfAngleDeg:null, length:null, area:126.7, bbox:[-10,-10,23.2,10,10,25] },
+  { id:"F005", name:"F005 – Ebene (Z=25.0)", type:"plane", sel:true, origin:[-0.36,0,25], axis:[0,0,-1], radius:null, radiusEnd:null, halfAngleDeg:null, length:null, area:687.4, bbox:[-18,-18,25,16.5,18,25] },
+  { id:"F006", name:"F006 – Zylinder (ø36.0, Außen)", type:"cylinder", sel:true, origin:[0,0,25], axis:[0,0,1], radius:18.0, radiusEnd:null, halfAngleDeg:null, length:7.0, area:688.1, bbox:[-18,-18,25,16.5,18,32] },
+  { id:"F007", name:"F007 – Ebene (X=16.5)", type:"plane", sel:true, origin:[16.5,0,28.5], axis:[1,0,0], radius:null, radiusEnd:null, halfAngleDeg:null, length:null, area:100.7, bbox:[16.5,-7.19,25,16.5,7.19,32] },
+  { id:"F008", name:"F008 – Ebene (Z=32.0)", type:"plane", sel:true, origin:[-0.64,0,32], axis:[0,0,1], radius:null, radiusEnd:null, halfAngleDeg:null, length:null, area:386.0, bbox:[-18,-18,32,16.5,18,32] },
+  { id:"F009", name:"F009 – Kegel (45.0°, ø28.0)", type:"cone", sel:true, origin:[0,0,32], axis:[0,0,1], radius:14.0, radiusEnd:6.0, halfAngleDeg:45.0, length:8.0, area:710.86, bbox:[-14,-14,32,14,14,40] },
+  { id:"F010", name:"F010 – Torus [gesperrt]", type:"torus", sel:false, origin:[0,0,41], axis:null, radius:null, radiusEnd:null, halfAngleDeg:null, length:null, area:85.1, bbox:[-6,-6,40,6,6,42] },
+  { id:"F011", name:"F011 – Zylinder (ø12.0, Außen)", type:"cylinder", sel:true, origin:[0,0,42], axis:[0,0,1], radius:6.0, radiusEnd:null, halfAngleDeg:null, length:18.0, area:678.58, bbox:[-6,-6,42,6,6,60] },
+  { id:"F012", name:"F012 – Kegel (45.0°, ø12.0)", type:"cone", sel:true, origin:[0,0,60], axis:[0,0,1], radius:6.0, radiusEnd:5.0, halfAngleDeg:45.0, length:1.0, area:48.88, bbox:[-6,-6,60,6,6,61] },
+  { id:"F013", name:"F013 – Ebene (Z=61.0)", type:"plane", sel:true, origin:[0,0,61], axis:[0,0,1], radius:null, radiusEnd:null, halfAngleDeg:null, length:null, area:78.54, bbox:[-5,-5,61,5,5,61] },
+];
+
+const FEATURE_MAP = Object.fromEntries(FEATURES.map(f => [f.id, f]));
+const TYPE_LABEL = { plane: "Ebene", cylinder: "Zylinder", cone: "Kegel", sphere: "Kugel", torus: "Torus (gesperrt)" };
+const TOL_LABEL = {
+  flatness: "Ebenheit", cylindricity: "Zylindrizität",
+  parallelism: "Parallelität", perpendicularity: "Rechtwinkligkeit", angularity: "Neigung",
+  position: "Position", coaxiality: "Koaxialität"
+};
+const TOL_CATEGORY = {
+  flatness: "form", cylindricity: "form",
+  parallelism: "orient", perpendicularity: "orient", angularity: "orient",
+  position: "loc", coaxiality: "loc"
+};
+
+// =============================================================================
+// 3. PROCEDURAL 3D MESH GENERATION FOR AUFNAHMESTIFT (F001 - F013)
+// =============================================================================
+function buildRevolvedQuadStrip(ptsA, ptsB, flip = false) {
+  const tris = [];
+  const n = ptsA.length;
+  for (let i = 0; i < n; i++) {
+    const j = (i + 1) % n;
+    if (!flip) {
+      tris.push([ptsA[i], ptsA[j], ptsB[j]]);
+      tris.push([ptsA[i], ptsB[j], ptsB[i]]);
+    } else {
+      tris.push([ptsA[i], ptsB[j], ptsA[j]]);
+      tris.push([ptsA[i], ptsB[i], ptsB[j]]);
+    }
+  }
+  return tris;
+}
+function circleRing(r, z, segs = 32, clipX = null) {
+  const pts = [];
+  for (let i = 0; i < segs; i++) {
+    const a = (i / segs) * Math.PI * 2;
+    let x = r * Math.cos(a), y = r * Math.sin(a);
+    if (clipX !== null && x > clipX) x = clipX;
+    pts.push([x, y, z]);
+  }
+  return pts;
+}
+function buildDisk(r, z, flip = false, segs = 32) {
+  const ring = circleRing(r, z, segs);
+  const c = [0, 0, z];
+  const tris = [];
+  for (let i = 0; i < segs; i++) {
+    const j = (i + 1) % segs;
+    tris.push(flip ? [c, ring[j], ring[i]] : [c, ring[i], ring[j]]);
+  }
+  return tris;
+}
+function buildAnnulus(rIn, rOut, z, flip = false, segs = 36, clipX = null) {
+  return buildRevolvedQuadStrip(circleRing(rIn, z, segs), circleRing(rOut, z, segs, clipX), flip);
+}
+function buildCollarCylinder(r, z0, z1, clipX, segs = 36) {
+  const aClip = Math.acos(clipX / r);
+  const tris = [];
+  const ring0 = [], ring1 = [];
+  for (let i = 0; i <= segs; i++) {
+    const a = aClip + (i / segs) * (2 * Math.PI - 2 * aClip);
+    const x = r * Math.cos(a), y = r * Math.sin(a);
+    ring0.push([x, y, z0]); ring1.push([x, y, z1]);
+  }
+  for (let i = 0; i < segs; i++) {
+    tris.push([ring0[i], ring0[i + 1], ring1[i + 1]]);
+    tris.push([ring0[i], ring1[i + 1], ring1[i]]);
+  }
+  return tris;
+}
+function buildUndercutTorus(rNom, depth, z0, z1, segs = 28, vSegs = 6) {
+  const tris = [], rings = [];
+  for (let v = 0; v <= vSegs; v++) {
+    const t = v / vSegs;
+    rings.push(circleRing(rNom - depth * Math.sin(t * Math.PI), z0 + t * (z1 - z0), segs));
+  }
+  for (let v = 0; v < vSegs; v++) tris.push(...buildRevolvedQuadStrip(rings[v], rings[v + 1], false));
+  return tris;
+}
+function buildPinMeshes() {
+  const segs = 32;
+  const flatY = Math.sqrt(18 * 18 - 16.5 * 16.5);
+  return {
+    F001: buildDisk(9.0, 0.0, true, segs),
+    F002: buildRevolvedQuadStrip(circleRing(9.0, 0.0, segs), circleRing(10.0, 1.0, segs)),
+    F003: buildRevolvedQuadStrip(circleRing(10.0, 1.0, segs), circleRing(10.0, 23.2, segs)),
+    F004: buildUndercutTorus(10.0, 0.6, 23.2, 25.0, 26, 5),
+    F005: buildAnnulus(10.0, 18.0, 25.0, true, 36, 16.5),
+    F006: buildCollarCylinder(18.0, 25.0, 32.0, 16.5, 34),
+    F007: [
+      [[16.5, -flatY, 25.0], [16.5, flatY, 25.0], [16.5, flatY, 32.0]],
+      [[16.5, -flatY, 25.0], [16.5, flatY, 32.0], [16.5, -flatY, 32.0]],
+    ],
+    F008: buildAnnulus(14.0, 18.0, 32.0, false, 36, 16.5),
+    F009: buildRevolvedQuadStrip(circleRing(14.0, 32.0, segs), circleRing(6.0, 40.0, segs)),
+    F010: buildUndercutTorus(6.0, 0.8, 40.0, 42.0, 24, 5),
+    F011: buildRevolvedQuadStrip(circleRing(6.0, 42.0, segs), circleRing(6.0, 60.0, segs)),
+    F012: buildRevolvedQuadStrip(circleRing(6.0, 60.0, segs), circleRing(5.0, 61.0, segs)),
+    F013: buildDisk(5.0, 61.0, false, segs),
+  };
+}
+const PIN_MESHES = buildPinMeshes();
+
+// =============================================================================
+// 4. LINEAR ALGEBRA & ISO 5459 / TTRS 6-DOF VALIDATOR
+// =============================================================================
+const vec = {
+  sub: (a, b) => [a[0]-b[0], a[1]-b[1], a[2]-b[2]],
+  add: (a, b) => [a[0]+b[0], a[1]+b[1], a[2]+b[2]],
+  scale: (a, s) => [a[0]*s, a[1]*s, a[2]*s],
+  dot: (a, b) => a[0]*b[0] + a[1]*b[1] + a[2]*b[2],
+  cross: (a, b) => [a[1]*b[2]-a[2]*b[1], a[2]*b[0]-a[0]*b[2], a[0]*b[1]-a[1]*b[0]],
+  norm: (a) => Math.hypot(a[0], a[1], a[2]),
+  unit: (a) => { const n = Math.hypot(a[0], a[1], a[2]); return n < 1e-12 ? [0,0,1] : [a[0]/n, a[1]/n, a[2]/n]; },
+};
+function orthoBasis(axis) {
+  const n = vec.unit(axis);
+  const ref = Math.abs(n[0]) > 0.9 ? [0,1,0] : [1,0,0];
+  const e1 = vec.unit(vec.cross(n, ref));
+  const e2 = vec.unit(vec.cross(n, e1));
+  return [e1, e2, n];
+}
+function dot6(a, b) { let s = 0; for (let i = 0; i < 6; i++) s += a[i]*b[i]; return s; }
+function norm6(a) { return Math.sqrt(dot6(a, a)); }
+function rowSpaceBasis(rows, tol = 1e-4) {
+  const basis = [];
+  for (const r of rows) {
+    const v = r.slice();
+    for (const b of basis) {
+      const d = dot6(v, b);
+      for (let i = 0; i < 6; i++) v[i] -= d * b[i];
+    }
+    const n = norm6(v);
+    if (n > tol) basis.push(v.map(x => x / n));
+  }
+  return basis;
+}
+function isInSubspace(row, basis, tol = 1e-3) {
+  const nr = norm6(row);
+  if (nr < 1e-12) return true;
+  const v = row.slice();
+  for (const b of basis) {
+    const d = dot6(v, b);
+    for (let i = 0; i < 6; i++) v[i] -= d * b[i];
+  }
+  return norm6(v) / nr <= tol;
+}
+function translationRow(pt, dir, refOrig, charLen) {
+  const u = vec.unit(dir);
+  const m = vec.cross(vec.scale(vec.sub(pt, refOrig), 1 / charLen), u);
+  return [u[0], u[1], u[2], m[0], m[1], m[2]];
+}
+function rotationRow(axis) { const u = vec.unit(axis); return [0,0,0,u[0],u[1],u[2]]; }
+function coneApex(f) {
+  const a = vec.unit(f.axis);
+  const rad = (f.halfAngleDeg * Math.PI) / 180;
+  const s = f.radius >= f.radiusEnd ? 1 : -1;
+  return vec.add(f.origin, vec.scale(a, s * (f.radius / Math.tan(rad))));
+}
+function featureConstraintRows(f, refOrig, charLen) {
+  if (!f || !f.sel || !f.axis) return [];
+  const [e1, e2, n] = orthoBasis(f.axis);
+  if (f.type === "plane") return [translationRow(f.origin, n, refOrig, charLen), rotationRow(e1), rotationRow(e2)];
+  if (f.type === "cylinder") return [translationRow(f.origin, e1, refOrig, charLen), translationRow(f.origin, e2, refOrig, charLen), rotationRow(e1), rotationRow(e2)];
+  if (f.type === "cone") {
+    const ap = coneApex(f);
+    return [translationRow(ap, e1, refOrig, charLen), translationRow(ap, e2, refOrig, charLen), translationRow(ap, n, refOrig, charLen), rotationRow(e1), rotationRow(e2)];
+  }
+  return [];
+}
+const DOF_NAMES = ["Tx", "Ty", "Tz", "Rx", "Ry", "Rz"];
+const DOF_CANON = [[1,0,0,0,0,0],[0,1,0,0,0,0],[0,0,1,0,0,0],[0,0,0,1,0,0],[0,0,0,0,1,0],[0,0,0,0,0,1]];
+
+function analyzeDrf(datumIds) {
+  const refOrig = [0, 0, 30.5], charLen = 50.0;
+  const rows = [], warnings = [], seen = new Set();
+  let prevRank = 0;
+  for (const { label, fid } of datumIds) {
+    if (!fid) continue;
+    const f = FEATURE_MAP[fid];
+    if (!f || !f.sel) { warnings.push(`Bezug ${label}: Ungültige oder gesperrte Fläche.`); continue; }
+    if (seen.has(fid)) { warnings.push(`Bezug ${label}: Fläche ${fid} bereits verwendet.`); continue; }
+    seen.add(fid);
+    rows.push(...featureConstraintRows(f, refOrig, charLen));
+    const basis = rowSpaceBasis(rows);
+    if (basis.length === prevRank) warnings.push(`Bezug ${label} (${fid}) ist redundant (sperrt keine weiteren DOFs).`);
+    prevRank = basis.length;
+  }
+  const basis = rowSpaceBasis(rows);
+  const locked = new Set();
+  for (let i = 0; i < 6; i++) if (isInSubspace(DOF_CANON[i], basis)) locked.add(DOF_NAMES[i]);
+  return { basis, rank: basis.length, locked, warnings, refOrig, charLen };
+}
+
+function requiredRowsForTolerance(tolType, f, refOrig, charLen) {
+  const [e1, e2, n] = orthoBasis(f.axis);
+  const p = f.origin, cat = TOL_CATEGORY[tolType];
+  if (cat === "form") return [];
+  if (cat === "orient") return [rotationRow(e1), rotationRow(e2)];
+  if (tolType === "coaxiality") return [translationRow(p, e1, refOrig, charLen), translationRow(p, e2, refOrig, charLen), rotationRow(e1), rotationRow(e2)];
+  if (f.type === "plane") return [translationRow(p, n, refOrig, charLen), rotationRow(e1), rotationRow(e2)];
+  if (f.type === "cylinder") return [translationRow(p, e1, refOrig, charLen), translationRow(p, e2, refOrig, charLen), rotationRow(e1), rotationRow(e2)];
+  if (f.type === "cone") {
+    const ap = coneApex(f);
+    return [translationRow(ap, e1, refOrig, charLen), translationRow(ap, e2, refOrig, charLen), translationRow(ap, n, refOrig, charLen), rotationRow(e1), rotationRow(e2)];
+  }
+  return [];
+}
+function mapMissingDofs(reqRows, basis) {
+  const missing = new Set();
+  for (const row of reqRows) {
+    if (!isInSubspace(row, basis)) {
+      for (let i = 0; i < 6; i++) if (Math.abs(row[i]) > 0.2 && !isInSubspace(DOF_CANON[i], basis)) missing.add(DOF_NAMES[i]);
+    }
+  }
+  return [...missing];
+}
+function lineAxisDistance(p1, a1, p2) { return vec.norm(vec.cross(vec.sub(p2, p1), vec.unit(a1))); }
+
+function validateTolerance(spec, drfDatums) {
+  const f = FEATURE_MAP[spec.targetId];
+  if (!f || !f.sel) return { status: "Ungültig", allowed: false, missing: [], msg: "Zielfläche ist gesperrt (kein analytischer Grundkörper)." };
+  if (!Number.isFinite(spec.value) || spec.value <= 0) return { status: "Ungültig", allowed: false, missing: [], msg: "Toleranzwert t muss eine positive Zahl > 0 sein." };
+  if (spec.type === "flatness" && f.type !== "plane") return { status: "Ungültig", allowed: false, missing: [], msg: "Ebenheit (⏥) ist nur auf ebenen Flächen (Plane) zulässig." };
+  if (spec.type === "cylindricity" && f.type !== "cylinder") return { status: "Ungültig", allowed: false, missing: [], msg: "Zylindrizität (⌭) ist nur auf Zylinderflächen zulässig." };
+  if (spec.type === "coaxiality" && f.type !== "cylinder" && f.type !== "cone") return { status: "Ungültig", allowed: false, missing: [], msg: "Koaxialität (◎) ist nur auf Zylinder- oder Kegelachsen zulässig." };
+
+  const cat = TOL_CATEGORY[spec.type];
+  if (cat === "form") {
+    if (drfDatums.length > 0) return { status: "Ungültig", allowed: false, missing: [], msg: "Formtoleranzen (DIN EN ISO 1101) dürfen keinen Bezug (DRF) referenzieren." };
+    return { status: "Vollständig", allowed: true, missing: [], msg: `Vollständig: Schwebende Formtoleranzzone (±${formatDinDecimal(spec.value/2)} mm) ohne Bezug erforderlich.` };
+  }
+  if (drfDatums.length === 0) return { status: "Unvollständig", allowed: false, missing: ["DRF"], msg: "Unvollständig: Richtungs-/Lagetoleranz erfordert ein Bezugssystem (DRF). Keine 3D-Zone erlaubt." };
+  if (drfDatums.some(d => d.fid === spec.targetId)) return { status: "Ungültig", allowed: false, missing: [], msg: "Zielfläche darf nicht zugleich Bezug im eigenen DRF sein." };
+
+  const prim = FEATURE_MAP[drfDatums[0].fid];
+  if (prim && prim.axis && f.axis) {
+    const cosAng = Math.min(1, Math.abs(vec.dot(vec.unit(f.axis), vec.unit(prim.axis))));
+    const angDeg = (Math.acos(cosAng) * 180) / Math.PI;
+    if (spec.type === "parallelism" && angDeg > 0.5) return { status: "Ungültig", allowed: false, missing: [], msg: `Ungültig: Nennwinkel zu Bezug ${drfDatums[0].label} beträgt ${angDeg.toFixed(1)}° (∥ erfordert 0°).` };
+    if (spec.type === "perpendicularity") {
+      const targetAng = ((f.type === "plane") !== (prim.type === "plane")) ? 0.0 : 90.0;
+      if (Math.abs(angDeg - targetAng) > 0.5) return { status: "Ungültig", allowed: false, missing: [], msg: `Ungültig: Nenngeometrie steht nicht rechtwinklig (⊥) zu Bezug ${drfDatums[0].label}.` };
+    }
+    if (spec.type === "angularity" && (angDeg < 0.5 || Math.abs(angDeg - 90) < 0.5) && f.type !== "cone") {
+      return { status: "Ungültig", allowed: false, missing: [], msg: `Ungültig: Neigung (∠) erfordert schrägen Nennwinkel (0° < α < 90°).` };
+    }
+    if (spec.type === "coaxiality") {
+      const hasAxisDatum = drfDatums.some(d => {
+        const df = FEATURE_MAP[d.fid];
+        if (!df || (df.type !== "cylinder" && df.type !== "cone")) return false;
+        const aDeg = (Math.acos(Math.min(1, Math.abs(vec.dot(vec.unit(f.axis), vec.unit(df.axis))))) * 180) / Math.PI;
+        return aDeg < 0.5 && lineAxisDistance(f.origin, f.axis, df.origin) < 0.05;
+      });
+      if (!hasAxisDatum) return { status: "Ungültig", allowed: false, missing: [], msg: "Ungültig: Koaxialität (◎) erfordert eine koaxiale Zylinder-/Kegel-Bezugsachse im DRF." };
+    }
+  }
+  const drf = analyzeDrf(drfDatums);
+  const req = requiredRowsForTolerance(spec.type, f, drf.refOrig, drf.charLen);
+  if (!req.every(r => isInSubspace(r, drf.basis))) {
+    const missing = mapMissingDofs(req, drf.basis);
+    return { status: "Unvollständig", allowed: false, missing, msg: `Unvollständig: DRF [${drfDatums.map(d=>d.label).join("|")}] sperrt nicht alle erforderlichen Freiheitsgrade (es fehlen: ${missing.length ? missing.join(", ") : "relevante DOFs"}). Keine 3D-Zone erlaubt.` };
+  }
+  return { status: "Vollständig", allowed: true, missing: [], msg: `Vollständig: Bezugssystem [${drfDatums.map(d=>d.label).join("|")}] sperrt alle erforderlichen DOFs (Rang ${drf.rank}/6). 3D-Toleranzzone freigegeben.` };
+}
+
+// =============================================================================
+// 5. 3D TOLERANCE ZONE MESH GENERATOR & DIN ISO 128-24 DASH-DOT CENTERLINES
+// =============================================================================
+function buildZoneMeshes(spec, scaleFactor) {
+  const f = FEATURE_MAP[spec.targetId];
+  const halfT = 0.5 * spec.value * scaleFactor;
+  const segs = 28;
+  const cat = TOL_CATEGORY[spec.type];
+  const color = cat === "form" ? "#10b981" : cat === "orient" ? "#f59e0b" : "#f43f5e";
+  const tris = [];
+  if (f.type === "plane") {
+    const n = vec.unit(f.axis);
+    for (const sgn of [-1, 1]) {
+      const off = vec.scale(n, sgn * halfT);
+      for (const tri of PIN_MESHES[f.id]) tris.push([vec.add(tri[0], off), vec.add(tri[1], off), vec.add(tri[2], off)]);
+    }
+  } else if (f.type === "cylinder") {
+    const z0 = f.origin[2], z1 = z0 + f.length;
+    if (spec.type === "cylindricity") {
+      const rIn = Math.max(0.5, f.radius - halfT), rOut = f.radius + halfT;
+      tris.push(...buildRevolvedQuadStrip(circleRing(rIn, z0, segs), circleRing(rIn, z1, segs)));
+      tris.push(...buildRevolvedQuadStrip(circleRing(rOut, z0, segs), circleRing(rOut, z1, segs)));
+    } else {
+      const rZone = Math.max(0.25, halfT);
+      tris.push(...buildRevolvedQuadStrip(circleRing(rZone, z0 - 2, segs), circleRing(rZone, z1 + 2, segs)));
+      tris.push(...buildDisk(rZone, z1 + 2, false, segs));
+      tris.push(...buildDisk(rZone, z0 - 2, true, segs));
+    }
+  } else if (f.type === "cone") {
+    const z0 = f.origin[2], z1 = z0 + f.length;
+    if (spec.type === "coaxiality") {
+      const rZone = Math.max(0.25, halfT);
+      tris.push(...buildRevolvedQuadStrip(circleRing(rZone, z0 - 2, segs), circleRing(rZone, z1 + 2, segs)));
+    } else {
+      const dr = halfT / Math.cos((f.halfAngleDeg * Math.PI) / 180);
+      for (const sgn of [-1, 1]) {
+        tris.push(...buildRevolvedQuadStrip(circleRing(Math.max(0.4, f.radius + sgn*dr), z0, segs), circleRing(Math.max(0.4, f.radiusEnd + sgn*dr), z1, segs)));
+      }
+    }
+  }
+  return { tris, color, specId: spec.id };
+}
+
+// DIN ISO 128-24 Linienart 04.1: Strichpunktlinie (long dash - gap - dot - gap - long dash)
+function buildDashDotSegments3D(p0, p1, dashLen = 7.5, gapLen = 2.0, dotLen = 0.9) {
+  const diff = vec.sub(p1, p0);
+  const total = vec.norm(diff);
+  if (total < 1e-4) return [];
+  const dir = vec.scale(diff, 1 / total);
+  const cycle = dashLen + gapLen + dotLen + gapLen;
+  const nCycles = Math.max(1, Math.round((total - dashLen) / cycle));
+  const fit = total / (nCycles * cycle + dashLen);
+  const d = dashLen * fit, g = gapLen * fit, t = dotLen * fit;
+  const segs = [];
+  let s = 0;
+  for (let i = 0; i < nCycles; i++) {
+    segs.push([vec.add(p0, vec.scale(dir, s)), vec.add(p0, vec.scale(dir, s + d))]);
+    s += d + g;
+    segs.push([vec.add(p0, vec.scale(dir, s)), vec.add(p0, vec.scale(dir, s + t))]);
+    s += t + g;
+  }
+  segs.push([vec.add(p0, vec.scale(dir, s)), p1]);
+  return segs;
+}
+
+// =============================================================================
+// 6. SDT WORST-CASE + MONTE-CARLO SOLVER
+// =============================================================================
+function mulberry32(seed) {
+  let a = seed >>> 0;
+  return function() {
+    a |= 0; a = (a + 0x6D2B79F5) | 0;
+    let t = Math.imul(a ^ (a >>> 15), 1 | a);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+function randn(rng) {
+  let u = 0, v = 0; while (u === 0) u = rng(); while (v === 0) v = rng();
+  return Math.sqrt(-2.0 * Math.log(u)) * Math.cos(2.0 * Math.PI * v);
+}
+function sampleDisk2D(rng, r, mode) {
+  if (r <= 0) return [0, 0];
+  if (mode === "uniform") { const a = rng()*Math.PI*2, rad = r*Math.sqrt(rng()); return [rad*Math.cos(a), rad*Math.sin(a)]; }
+  const s = r / 3.0;
+  for (let k = 0; k < 20; k++) { const x = randn(rng)*s, y = randn(rng)*s; if (x*x+y*y <= r*r) return [x, y]; }
+  return [0, 0];
+}
+function featureMidpoint(f) {
+  if ((f.type === "cylinder" || f.type === "cone") && f.length) return vec.add(f.origin, vec.scale(vec.unit(f.axis), 0.5*f.length));
+  return f.origin.slice();
+}
+function runSdtSolver(activeSpecs, cfg) {
+  const n = cfg.nSamples, rng = mulberry32(42), pEval = cfg.targetPoint, dEval = vec.unit(cfg.evalDir);
+  const totalLin = new Float64Array(n), totalWx = new Float64Array(n), totalWy = new Float64Array(n), totalWz = new Float64Array(n);
+  let wcMinTotal = 0, wcMaxTotal = 0, wcTiltTotal = 0;
+  const contribs = [];
+
+  for (const spec of activeSpecs) {
+    const f = FEATURE_MAP[spec.targetId], halfT = 0.5 * spec.value;
+    const [e1, e2, fn] = orthoBasis(f.axis);
+    const orig = featureMidpoint(f), lever = vec.sub(pEval, orig), lxd = vec.cross(lever, dEval);
+    const gt = [vec.dot(dEval, e1), vec.dot(dEval, e2), vec.dot(dEval, fn)];
+    const gw = [vec.dot(lxd, e1), vec.dot(lxd, e2), vec.dot(lxd, fn)];
+    const lin = new Float64Array(n);
+    let wcMin = 0, wcMax = 0, wcTilt = 0;
+
+    if (f.type === "plane") {
+      const b = f.bbox, R = Math.max(Math.abs(b[0]-orig[0]), Math.abs(b[3]-orig[0]), Math.abs(b[1]-orig[1]), Math.abs(b[4]-orig[1]), 1.0);
+      const allowW = (spec.type === "flatness" || spec.type === "position"), maxTilt = halfT / R;
+      wcTilt = maxTilt;
+      const wcAmp = halfT * Math.max(allowW ? Math.abs(gt[2]) : 0, Math.hypot(gw[0], gw[1]) / R);
+      wcMin = -wcAmp; wcMax = wcAmp;
+      for (let i = 0; i < n; i++) {
+        let w = 0, a = 0, bRot = 0;
+        for (let tries = 0; tries < 30; tries++) {
+          if (cfg.mode === "uniform") { w = allowW ? (rng()*2-1)*halfT : 0; a = (rng()*2-1)*maxTilt; bRot = (rng()*2-1)*maxTilt; }
+          else { w = allowW ? randn(rng)*(halfT/3) : 0; a = randn(rng)*(maxTilt/3); bRot = randn(rng)*(maxTilt/3); }
+          if (Math.abs(w) + R * Math.hypot(a, bRot) <= halfT) break;
+        }
+        lin[i] = gt[2]*w + gw[0]*a + gw[1]*bRot;
+        totalLin[i] += lin[i]; totalWx[i] += a*e1[0]+bRot*e2[0]; totalWy[i] += a*e1[1]+bRot*e2[1]; totalWz[i] += a*e1[2]+bRot*e2[2];
+      }
+    } else if (f.type === "cylinder") {
+      const L = Math.max(1e-3, f.length || 10);
+      if (TOL_CATEGORY[spec.type] === "orient") {
+        const tiltR = spec.value / L; wcTilt = tiltR;
+        const wcAmp = tiltR * Math.hypot(gw[0], gw[1]); wcMin = -wcAmp; wcMax = wcAmp;
+        for (let i = 0; i < n; i++) {
+          const [a, bRot] = sampleDisk2D(rng, tiltR, cfg.mode);
+          lin[i] = gw[0]*a + gw[1]*bRot;
+          totalLin[i] += lin[i]; totalWx[i] += a*e1[0]+bRot*e2[0]; totalWy[i] += a*e1[1]+bRot*e2[1]; totalWz[i] += a*e1[2]+bRot*e2[2];
+        }
+      } else {
+        const cp = Math.hypot(0.5*gt[0]+gw[1]/L, 0.5*gt[1]-gw[0]/L), cm = Math.hypot(0.5*gt[0]-gw[1]/L, 0.5*gt[1]+gw[0]/L);
+        const wcAmp = halfT * (cp + cm); wcMin = -wcAmp; wcMax = wcAmp; wcTilt = spec.value / L;
+        for (let i = 0; i < n; i++) {
+          const [px, py] = sampleDisk2D(rng, halfT, cfg.mode), [mx, my] = sampleDisk2D(rng, halfT, cfg.mode);
+          const u = 0.5*(px+mx), v = 0.5*(py+my), bRot = (px-mx)/L, a = -(py-my)/L;
+          lin[i] = gt[0]*u + gt[1]*v + gw[0]*a + gw[1]*bRot;
+          totalLin[i] += lin[i]; totalWx[i] += a*e1[0]+bRot*e2[0]; totalWy[i] += a*e1[1]+bRot*e2[1]; totalWz[i] += a*e1[2]+bRot*e2[2];
+        }
+      }
+    } else if (f.type === "cone") {
+      const L = Math.max(1e-3, f.length || 8), ang = (f.halfAngleDeg * Math.PI) / 180;
+      const sinA = Math.sin(ang), cosA = Math.cos(ang), tanA = sinA / cosA;
+      const r1 = f.radius, r2 = f.radiusEnd, sTaper = r1 >= r2 ? 1 : -1, lGen = L / cosA;
+      if (spec.type === "coaxiality") {
+        const cp = Math.hypot(0.5*gt[0]+gw[1]/L, 0.5*gt[1]-gw[0]/L), cm = Math.hypot(0.5*gt[0]-gw[1]/L, 0.5*gt[1]+gw[0]/L);
+        const wcBase = halfT * (cp + cm); wcMin = -wcBase; wcMax = wcBase; wcTilt = spec.value / L;
+        if (cfg.coneCoupling) { const lift = (halfT/tanA)*sTaper*gt[2]; wcMax = Math.max(wcMax, wcBase+Math.max(0,lift)); wcMin = Math.min(wcMin, -wcBase+Math.min(0,lift)); }
+        for (let i = 0; i < n; i++) {
+          const [px, py] = sampleDisk2D(rng, halfT, cfg.mode), [mx, my] = sampleDisk2D(rng, halfT, cfg.mode);
+          const u = 0.5*(px+mx), v = 0.5*(py+my), bRot = (px-mx)/L, a = -(py-my)/L, w = cfg.coneCoupling ? sTaper*Math.hypot(u,v)/tanA : 0;
+          lin[i] = gt[0]*u + gt[1]*v + gt[2]*w + gw[0]*a + gw[1]*bRot;
+          totalLin[i] += lin[i]; totalWx[i] += a*e1[0]+bRot*e2[0]; totalWy[i] += a*e1[1]+bRot*e2[1]; totalWz[i] += a*e1[2]+bRot*e2[2];
+        }
+      } else if (TOL_CATEGORY[spec.type] === "orient") {
+        const tiltR = spec.value / lGen; wcTilt = tiltR;
+        const wcAmp = tiltR * Math.hypot(gw[0], gw[1]); wcMin = -wcAmp; wcMax = wcAmp;
+        for (let i = 0; i < n; i++) {
+          const [a, bRot] = sampleDisk2D(rng, tiltR, cfg.mode);
+          lin[i] = gw[0]*a + gw[1]*bRot;
+          totalLin[i] += lin[i]; totalWx[i] += a*e1[0]+bRot*e2[0]; totalWy[i] += a*e1[1]+bRot*e2[1]; totalWz[i] += a*e1[2]+bRot*e2[2];
+        }
+      } else {
+        const c1 = -0.5*L*cosA - sTaper*r1*sinA, c2 = 0.5*L*cosA - sTaper*r2*sinA, dc = c2 - c1;
+        const gLam = gt[2] * (halfT / sinA);
+        const h1 = Math.hypot((c2/(dc*cosA))*gt[0] - gw[1]/dc, (c2/(dc*cosA))*gt[1] + gw[0]/dc);
+        const h2 = Math.hypot((-c1/(dc*cosA))*gt[0] + gw[1]/dc, (-c1/(dc*cosA))*gt[1] - gw[0]/dc);
+        const wcAmp = Math.max(Math.abs(gLam), halfT * (h1 + h2)); wcMin = -wcAmp; wcMax = wcAmp; wcTilt = spec.value / dc;
+        for (let i = 0; i < n; i++) {
+          const lam = cfg.mode === "uniform" ? (rng()*2 - 1) : Math.max(-1, Math.min(1, randn(rng)/3));
+          const rem = halfT * (1 - Math.abs(lam));
+          const [q1x, q1y] = sampleDisk2D(rng, rem, cfg.mode), [q2x, q2y] = sampleDisk2D(rng, rem, cfg.mode);
+          const w = (halfT/sinA)*lam, u = (c2*q1x - c1*q2x)/(dc*cosA), v = (c2*q1y - c1*q2y)/(dc*cosA), bRot = (q2x-q1x)/dc, a = (q1y-q2y)/dc;
+          lin[i] = gt[0]*u + gt[1]*v + gt[2]*w + gw[0]*a + gw[1]*bRot;
+          totalLin[i] += lin[i]; totalWx[i] += a*e1[0]+bRot*e2[0]; totalWy[i] += a*e1[1]+bRot*e2[1]; totalWz[i] += a*e1[2]+bRot*e2[2];
+        }
+      }
+    }
+    let sum = 0, sum2 = 0; for (let i = 0; i < n; i++) { sum += lin[i]; sum2 += lin[i]*lin[i]; }
+    const mean = sum / n, variance = Math.max(0, sum2/n - mean*mean);
+    wcMinTotal += wcMin; wcMaxTotal += wcMax; wcTiltTotal += wcTilt;
+    contribs.push({ spec, feature: f, wcMin, wcMax, wcTilt, mean, std: Math.sqrt(variance), variance });
+  }
+  let sum = 0, sum2 = 0, mcMin = Infinity, mcMax = -Infinity, tiltMax = 0;
+  for (let i = 0; i < n; i++) {
+    const v = totalLin[i]; sum += v; sum2 += v*v; if (v < mcMin) mcMin = v; if (v > mcMax) mcMax = v;
+    const wx = totalWx[i], wy = totalWy[i], wz = totalWz[i], par = wx*dEval[0]+wy*dEval[1]+wz*dEval[2];
+    const tMag = Math.hypot(wx - par*dEval[0], wy - par*dEval[1], wz - par*dEval[2]);
+    if (tMag > tiltMax) tiltMax = tMag;
+  }
+  const mcMean = n ? sum/n : 0, mcStd = Math.sqrt(n ? Math.max(0, sum2/n - mcMean*mcMean) : 0);
+  const sumVar = contribs.reduce((acc, c) => acc + c.variance, 0) || 1e-18;
+  for (const c of contribs) c.varShare = (c.variance / sumVar) * 100;
+  contribs.sort((a, b) => b.varShare - a.varShare);
+  const limit = cfg.workpieceTol / 10, uStat = Math.hypot(2*mcStd, cfg.gaugeU), uWc = Math.max(Math.abs(wcMinTotal), Math.abs(wcMaxTotal)) + cfg.gaugeU;
+  return {
+    samples: totalLin, wcMin: wcMinTotal, wcMax: wcMaxTotal, wcTilt: wcTiltTotal,
+    mcMin: activeSpecs.length ? mcMin : 0, mcMax: activeSpecs.length ? mcMax : 0,
+    mcMean, mcStd, tiltMax, contribs,
+    golden: { limit, uStat, uWc, passStat: uStat <= limit, passWc: uWc <= limit }
+  };
+}
+
+// =============================================================================
+// 7. APPLICATION STATE
+// =============================================================================
+const state = {
+  selectedFaceId: null,
+  datums: { A: null, B: null, C: null },
+  tolerances: [],
+  nextTolId: 1,
+  scaleFactor: 50,
+  showEdges: false,
+  translucent: true,
+  showCenterlines: true,
+  showDatumLabels: true,
+  showFcf3D: true,
+  probePoint: [15, 0, 61],
+  evalDir: [0, 0, 1],
+  lastReport: null,
+  cam: { yaw: 0.72, pitch: 0.42, zoom: 5.8, panX: 0, panY: 0, center: [0, 0, 30.5] },
+  screenTris: [],
+};
+
+function getDrfForMode(mode) {
+  if (mode === "NONE") return [];
+  const out = [];
+  for (const lbl of mode.split("|")) if (state.datums[lbl]) out.push({ label: lbl, fid: state.datums[lbl] });
+  return out;
+}
+function revalidateAll() {
+  for (const t of state.tolerances) {
+    const prevAllowed = t.validation ? t.validation.allowed : false;
+    t.validation = validateTolerance(t, getDrfForMode(t.drfMode));
+    if (!t.validation.allowed) t.visible = false;
+    else if (!prevAllowed) t.visible = true;
+  }
+}
+
+// =============================================================================
+// 8. 3D CANVAS RENDERER WITH DIN TECHNICAL DRAWING OVERLAYS
+// =============================================================================
+const canvas = document.getElementById("viewport");
+const ctx = canvas.getContext("2d");
+
+function getThemeColors() {
+  const cs = getComputedStyle(document.documentElement);
+  const isLight = document.documentElement.classList.contains("light");
+  return {
+    bg: cs.getPropertyValue("--content").trim() || (isLight ? "#f8fafc" : "#111827"),
+    card: cs.getPropertyValue("--card").trim() || (isLight ? "#ffffff" : "#161b22"),
+    fg: cs.getPropertyValue("--foreground").trim() || (isLight ? "#0f172a" : "#f1f5f9"),
+    muted: cs.getPropertyValue("--muted-foreground").trim() || (isLight ? "#64748b" : "#94a3b8"),
+    primary: cs.getPropertyValue("--primary").trim() || "#3b82f6",
+    border: cs.getPropertyValue("--border").trim() || (isLight ? "#cbd5e1" : "#334155"),
+    isLight,
+  };
+}
+
+function projectPoint(pt, w, h) {
+  const { yaw, pitch, zoom, panX, panY, center } = state.cam;
+  const x = pt[0] - center[0], y = pt[1] - center[1], z = pt[2] - center[2];
+  const cy = Math.cos(yaw), sy = Math.sin(yaw), cp = Math.cos(pitch), sp = Math.sin(pitch);
+  const x1 = x * cy - y * sy, y1 = x * sy + y * cy, z1 = z;
+  const y2 = y1 * cp - z1 * sp, z2 = y1 * sp + z1 * cp;
+  const dist = 220, s = zoom * (dist / (dist - y2));
+  return { sx: w * 0.5 + panX + x1 * s, sy: h * 0.5 + panY - z2 * s, depth: y2, view: [x1, y2, z2] };
+}
+function hexToRgb(hex) { const h = hex.replace("#", ""); return [parseInt(h.slice(0,2),16), parseInt(h.slice(2,4),16), parseInt(h.slice(4,6),16)]; }
+function faceBaseColor(f, isLight) {
+  if (!f.sel) return isLight ? "#64748b" : "#475569";
+  if (f.id === state.selectedFaceId) return "#ff9f1c";
+  return isLight ? "#94a3b8" : "#8093a8";
+}
+
+// Draw authentic DIN EN ISO 5459 Datum Feature Symbol: filled triangle on feature + leader + square [A]
+function drawDinDatumSymbol2D(pAnchor, pLeadEnd, letter, theme) {
+  const dx = pLeadEnd.sx - pAnchor.sx, dy = pLeadEnd.sy - pAnchor.sy;
+  const len = Math.hypot(dx, dy) || 1;
+  const ux = dx / len, uy = dy / len;
+  const px = -uy, py = ux; // perpendicular to leader (base of triangle lies along feature)
+
+  const triH = 9.5;
+  const halfB = triH / Math.sqrt(3);
+  const ink = theme.isLight ? "#0f172a" : "#f8fafc";
+  const boxFill = theme.isLight ? "#ffffff" : "#0d1117";
+
+  ctx.save();
+  // Filled equilateral Bezugsdreieck (flat base directly at pAnchor)
+  ctx.beginPath();
+  ctx.moveTo(pAnchor.sx - px * halfB, pAnchor.sy - py * halfB);
+  ctx.lineTo(pAnchor.sx + px * halfB, pAnchor.sy + py * halfB);
+  ctx.lineTo(pAnchor.sx + ux * triH, pAnchor.sy + uy * triH);
+  ctx.closePath();
+  ctx.fillStyle = ink;
+  ctx.fill();
+
+  // Thin Bezugslinie (leader line)
+  ctx.strokeStyle = ink;
+  ctx.lineWidth = 1.5;
+  ctx.beginPath();
+  ctx.moveTo(pAnchor.sx + ux * triH, pAnchor.sy + uy * triH);
+  ctx.lineTo(pLeadEnd.sx, pLeadEnd.sy);
+  ctx.stroke();
+
+  // Quadratischer Bezugsrahmen [ A ]
+  const box = 22;
+  const bx = pLeadEnd.sx - box / 2, by = pLeadEnd.sy - box / 2;
+  ctx.fillStyle = boxFill;
+  ctx.fillRect(bx, by, box, box);
+  ctx.strokeStyle = ink;
+  ctx.lineWidth = 1.6;
+  ctx.strokeRect(bx, by, box, box);
+
+  ctx.fillStyle = ink;
+  ctx.font = "700 13px ui-monospace, monospace";
+  ctx.textAlign = "center";
+  ctx.textBaseline = "middle";
+  ctx.fillText(letter, pLeadEnd.sx, pLeadEnd.sy + 0.5);
+  ctx.restore();
+}
+
+// Draw authentic DIN EN ISO 1101 Feature Control Frame (Toleranzrahmen) with leader arrow in 3D view
+function drawDinFcfCallout2D(pAnchor, pBox, spec, feature, theme) {
+  const ink = theme.isLight ? "#0f172a" : "#f8fafc";
+  const boxFill = theme.isLight ? "#ffffff" : "#0d1117";
+  const prefix = usesDiameterZone(spec.type, feature.type) ? "⌀" : "";
+  const valStr = `${prefix}${formatDinDecimal(spec.value)}`;
+  const datums = spec.drfMode && spec.drfMode !== "NONE" ? spec.drfMode.split("|") : [];
+
+  ctx.save();
+  ctx.font = "600 11.5px ui-monospace, monospace";
+  const hBox = 20;
+  const symW = 22;
+  const valW = Math.max(42, ctx.measureText(valStr).width + 10);
+  const dW = 18;
+  const totalW = symW + valW + datums.length * dW;
+
+  const isRight = pBox.sx >= pAnchor.sx;
+  const bx = isRight ? pBox.sx : pBox.sx - totalW;
+  const by = pBox.sy - hBox / 2;
+  const elbowX = isRight ? bx : bx + totalW;
+
+  // Thin DIN leader line with elbow + filled arrow head pointing to feature/axis
+  ctx.strokeStyle = ink;
+  ctx.fillStyle = ink;
+  ctx.lineWidth = 1.3;
+  ctx.beginPath();
+  ctx.moveTo(elbowX, pBox.sy);
+  ctx.lineTo(elbowX + (isRight ? -8 : 8), pBox.sy);
+  ctx.lineTo(pAnchor.sx, pAnchor.sy);
+  ctx.stroke();
+
+  const ang = Math.atan2(pAnchor.sy - pBox.sy, pAnchor.sx - (elbowX + (isRight ? -8 : 8)));
+  ctx.beginPath();
+  ctx.moveTo(pAnchor.sx, pAnchor.sy);
+  ctx.lineTo(pAnchor.sx - 8 * Math.cos(ang - 0.32), pAnchor.sy - 8 * Math.sin(ang - 0.32));
+  ctx.lineTo(pAnchor.sx - 8 * Math.cos(ang + 0.32), pAnchor.sy - 8 * Math.sin(ang + 0.32));
+  ctx.closePath();
+  ctx.fill();
+
+  // Outer frame
+  ctx.fillStyle = boxFill;
+  ctx.fillRect(bx, by, totalW, hBox);
+  ctx.strokeStyle = ink;
+  ctx.lineWidth = 1.4;
+  ctx.strokeRect(bx, by, totalW, hBox);
+
+  // Cell 1: DIN geometric symbol
+  ctx.strokeStyle = ink;
+  drawCanvasTolSymbol(ctx, spec.type, bx + symW / 2, by + hBox / 2, 5.2);
+
+  // Cell 2: Tolerance value (with ⌀ & German decimal comma)
+  let xCur = bx + symW;
+  ctx.beginPath(); ctx.moveTo(xCur, by); ctx.lineTo(xCur, by + hBox); ctx.stroke();
+  ctx.fillStyle = ink;
+  ctx.textAlign = "center"; ctx.textBaseline = "middle";
+  ctx.fillText(valStr, xCur + valW / 2, by + hBox / 2 + 0.5);
+  xCur += valW;
+
+  // Datum cells
+  for (const d of datums) {
+    ctx.beginPath(); ctx.moveTo(xCur, by); ctx.lineTo(xCur, by + hBox); ctx.stroke();
+    ctx.fillText(d, xCur + dW / 2, by + hBox / 2 + 0.5);
+    xCur += dW;
+  }
+  ctx.restore();
+}
+
+function drawViewport() {
+  const rect = canvas.getBoundingClientRect();
+  const dpr = window.devicePixelRatio || 1;
+  if (canvas.width !== Math.round(rect.width * dpr) || canvas.height !== Math.round(rect.height * dpr)) {
+    canvas.width = Math.max(1, Math.round(rect.width * dpr));
+    canvas.height = Math.max(1, Math.round(rect.height * dpr));
+  }
+  const w = rect.width, h = rect.height;
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+
+  const theme = getThemeColors();
+  ctx.fillStyle = theme.bg;
+  ctx.fillRect(0, 0, w, h);
+
+  const drawList = [], pickList = [];
+  const lightDir = vec.unit([0.45, 0.72, 0.52]);
+
+  // 1. Part faces
+  for (const f of FEATURES) {
+    const tris = PIN_MESHES[f.id];
+    const [br, bg, bb] = hexToRgb(faceBaseColor(f, theme.isLight));
+    const isSel = f.id === state.selectedFaceId;
+    const alpha = isSel ? 0.95 : (state.translucent ? (f.sel ? 0.40 : 0.28) : 0.92);
+    for (const tri of tris) {
+      const p0 = projectPoint(tri[0], w, h), p1 = projectPoint(tri[1], w, h), p2 = projectPoint(tri[2], w, h);
+      const n = vec.unit(vec.cross(vec.sub(p1.view, p0.view), vec.sub(p2.view, p0.view)));
+      const shade = 0.38 + 0.62 * Math.abs(vec.dot(n, lightDir));
+      const depth = (p0.depth + p1.depth + p2.depth) / 3;
+      const item = { p0, p1, p2, depth, fill: `rgba(${Math.round(br*shade)},${Math.round(bg*shade)},${Math.round(bb*shade)},${alpha})`, isZone: false, faceId: f.id, isSel };
+      drawList.push(item); pickList.push(item);
+    }
+  }
+
+  // 2. Valid 3D Tolerance Zones ONLY
+  for (const tol of state.tolerances) {
+    if (!tol.validation || !tol.validation.allowed || !tol.visible) continue;
+    const zone = buildZoneMeshes(tol, state.scaleFactor);
+    const [zr, zg, zb] = hexToRgb(zone.color);
+    for (const tri of zone.tris) {
+      const p0 = projectPoint(tri[0], w, h), p1 = projectPoint(tri[1], w, h), p2 = projectPoint(tri[2], w, h);
+      const n = vec.unit(vec.cross(vec.sub(p1.view, p0.view), vec.sub(p2.view, p0.view)));
+      const shade = 0.55 + 0.45 * Math.abs(vec.dot(n, lightDir));
+      drawList.push({
+        p0, p1, p2, depth: (p0.depth + p1.depth + p2.depth) / 3,
+        fill: `rgba(${Math.round(zr*shade)},${Math.round(zg*shade)},${Math.round(zb*shade)},0.46)`,
+        stroke: `rgba(${zr},${zg},${zb},0.25)`, isZone: true, faceId: null, isSel: false
+      });
+    }
+  }
+
+  drawList.sort((a, b) => a.depth - b.depth);
+  state.screenTris = pickList.sort((a, b) => b.depth - a.depth);
+
+  for (const t of drawList) {
+    ctx.beginPath();
+    ctx.moveTo(t.p0.sx, t.p0.sy); ctx.lineTo(t.p1.sx, t.p1.sy); ctx.lineTo(t.p2.sx, t.p2.sy);
+    ctx.closePath();
+    ctx.fillStyle = t.fill; ctx.fill();
+    if (state.showEdges && !t.isZone) {
+      ctx.strokeStyle = theme.isLight ? "rgba(15,23,42,0.22)" : "rgba(255,255,255,0.16)";
+      ctx.lineWidth = 0.6; ctx.stroke();
+    } else if (t.isSel) {
+      ctx.strokeStyle = "rgba(56,189,248,0.45)"; ctx.lineWidth = 0.5; ctx.stroke();
+    } else if (t.isZone && t.stroke) {
+      ctx.strokeStyle = t.stroke; ctx.lineWidth = 0.4; ctx.stroke();
+    }
+  }
+
+  // 3. DIN ISO 128-24 Linienart 04.1: Strichpunktlinie (abgeleitete Mittellinie / Symmetrieachse)
+  if (state.showCenterlines) {
+    const segs = buildDashDotSegments3D([0, 0, -9], [0, 0, 70], 7.5, 2.0, 0.9);
+    ctx.save();
+    ctx.strokeStyle = theme.isLight ? "#dc2626" : "#fb7185";
+    ctx.lineWidth = 1.6;
+    ctx.lineCap = "round";
+    for (const [a, b] of segs) {
+      const pa = projectPoint(a, w, h), pb = projectPoint(b, w, h);
+      ctx.beginPath(); ctx.moveTo(pa.sx, pa.sy); ctx.lineTo(pb.sx, pb.sy); ctx.stroke();
+    }
+    // Cross-ticks at top & bottom (DIN Symmetriekreuz on end faces)
+    for (const zEnd of [0, 61]) {
+      const rCross = zEnd === 61 ? 7.5 : 11.5;
+      for (const dir of [[1,0,0],[0,1,0]]) {
+        const cSegs = buildDashDotSegments3D(
+          [-rCross*dir[0], -rCross*dir[1], zEnd],
+          [ rCross*dir[0],  rCross*dir[1], zEnd],
+          4.5, 1.5, 0.7
+        );
+        ctx.lineWidth = 1.1;
+        ctx.globalAlpha = 0.7;
+        for (const [a, b] of cSegs) {
+          const pa = projectPoint(a, w, h), pb = projectPoint(b, w, h);
+          ctx.beginPath(); ctx.moveTo(pa.sx, pa.sy); ctx.lineTo(pb.sx, pb.sy); ctx.stroke();
+        }
+      }
+    }
+    ctx.restore();
+  }
+
+  // 4. Target Probe Point & Measurement Arrow (Messuhr)
+  const pp = projectPoint(state.probePoint, w, h);
+  const ptTip = projectPoint(vec.add(state.probePoint, vec.scale(vec.unit(state.evalDir), 11)), w, h);
+  ctx.save();
+  ctx.strokeStyle = "#22c55e"; ctx.fillStyle = "#22c55e"; ctx.lineWidth = 2.4;
+  ctx.beginPath(); ctx.moveTo(pp.sx, pp.sy); ctx.lineTo(ptTip.sx, ptTip.sy); ctx.stroke();
+  ctx.beginPath(); ctx.arc(pp.sx, pp.sy, 4.5, 0, Math.PI * 2); ctx.fill();
+  const ang = Math.atan2(ptTip.sy - pp.sy, ptTip.sx - pp.sx);
+  ctx.beginPath();
+  ctx.moveTo(ptTip.sx, ptTip.sy);
+  ctx.lineTo(ptTip.sx - 8.5 * Math.cos(ang - 0.38), ptTip.sy - 8.5 * Math.sin(ang - 0.38));
+  ctx.lineTo(ptTip.sx - 8.5 * Math.cos(ang + 0.38), ptTip.sy - 8.5 * Math.sin(ang + 0.38));
+  ctx.closePath(); ctx.fill();
+  ctx.font = "600 11.5px ui-monospace, monospace";
+  ctx.fillText("Messuhr", ptTip.sx + 7, ptTip.sy + 4);
+  ctx.restore();
+
+  // 5. DIN EN ISO 5459 Datum Symbols (Bezugsdreieck + Bezugslinie + Quadratrahmen [A]/[B]/[C])
+  if (state.showDatumLabels) {
+    const datumOffsets = {
+      A: { phi: 0.45, lead: 14 },
+      B: { phi: -0.55, lead: 16 },
+      C: { phi: 0.0, lead: 15 },
+    };
+    for (const lbl of ["A", "B", "C"]) {
+      const fid = state.datums[lbl];
+      if (!fid) continue;
+      const f = FEATURE_MAP[fid];
+      const cfgD = datumOffsets[lbl];
+      let anchor, leadEnd;
+      if (f.type === "plane") {
+        if (Math.abs(f.axis[2]) > 0.9) {
+          const rOut = Math.max(Math.abs(f.bbox[0]), Math.abs(f.bbox[3])) * 0.92;
+          anchor = [rOut * Math.cos(cfgD.phi), rOut * Math.sin(cfgD.phi), f.origin[2]];
+          leadEnd = vec.add(anchor, vec.scale(vec.unit(f.axis), cfgD.lead));
+        } else {
+          anchor = f.origin.slice();
+          leadEnd = vec.add(anchor, vec.scale(vec.unit(f.axis), cfgD.lead));
+        }
+      } else {
+        // Cylinder / Cone: anchor on mantle / radial extension of derived axis
+        const zMid = f.origin[2] + (f.length || 0) * 0.5;
+        const r = f.radiusEnd ? 0.5 * (f.radius + f.radiusEnd) : (f.radius || 8);
+        const dir = [Math.cos(cfgD.phi), Math.sin(cfgD.phi), 0];
+        anchor = [r * dir[0], r * dir[1], zMid];
+        leadEnd = vec.add(anchor, vec.scale(dir, cfgD.lead));
+      }
+      drawDinDatumSymbol2D(projectPoint(anchor, w, h), projectPoint(leadEnd, w, h), lbl, theme);
+    }
+  }
+
+  // 6. DIN EN ISO 1101 Feature Control Frames (Toleranzrahmen) in 3D view for valid visible tolerances
+  if (state.showFcf3D) {
+    const visibleValid = state.tolerances.filter(t => t.validation && t.validation.allowed && t.visible);
+    visibleValid.forEach((tol, idx) => {
+      const f = FEATURE_MAP[tol.targetId];
+      // Anchor on axis (for axis tolerances) or on surface rim
+      const isAxisTol = (f.type === "cylinder" || f.type === "cone") && tol.type !== "cylindricity" && !(f.type === "cone" && tol.type === "position");
+      let anchor3D;
+      if (isAxisTol) {
+        const zFrac = 0.35 + ((idx % 3) * 0.22);
+        anchor3D = [0, 0, f.origin[2] + (f.length || 10) * zFrac];
+      } else if (f.type === "plane") {
+        anchor3D = [-13, 0, f.origin[2]];
+      } else {
+        const r = f.radiusEnd ? 0.5 * (f.radius + f.radiusEnd) : (f.radius || 8);
+        anchor3D = [-r, 0, f.origin[2] + (f.length || 8) * 0.5];
+      }
+      const pAnchor = projectPoint(anchor3D, w, h);
+      const side = (idx % 2 === 0) ? -1 : 1;
+      const pBox = {
+        sx: Math.max(115, Math.min(w - 125, pAnchor.sx + side * 62)),
+        sy: Math.max(36, Math.min(h - 46, pAnchor.sy - 16 + (idx % 3 - 1) * 26)),
+      };
+      drawDinFcfCallout2D(pAnchor, pBox, tol, f, theme);
+    });
+  }
+
+  // 7. Bottom-Left 3D Coordinate Axes Triad
+  const ax0 = 42, ay0 = h - 42, len = 24;
+  const { yaw, pitch } = state.cam;
+  const cy = Math.cos(yaw), sy = Math.sin(yaw), cp = Math.cos(pitch), sp = Math.sin(pitch);
+  for (const ax of [{ d:[1,0,0], col:"#ef4444", lbl:"X" }, { d:[0,1,0], col:"#22c55e", lbl:"Y" }, { d:[0,0,1], col:"#3b82f6", lbl:"Z" }]) {
+    const [x, y, z] = ax.d;
+    const x1 = x*cy - y*sy, y1 = x*sy + y*cy, z2 = y1*sp + z*cp;
+    const ex = ax0 + x1*len, ey = ay0 - z2*len;
+    ctx.strokeStyle = ax.col; ctx.lineWidth = 2;
+    ctx.beginPath(); ctx.moveTo(ax0, ay0); ctx.lineTo(ex, ey); ctx.stroke();
+    ctx.fillStyle = ax.col; ctx.font = "700 12px ui-monospace, monospace";
+    ctx.fillText(ax.lbl, ex + 4, ey + 4);
+  }
+}
+
+function pointInTri(px, py, a, b, c) {
+  const v0x = c.sx-a.sx, v0y = c.sy-a.sy, v1x = b.sx-a.sx, v1y = b.sy-a.sy, v2x = px-a.sx, v2y = py-a.sy;
+  const d00 = v0x*v0x+v0y*v0y, d01 = v0x*v1x+v0y*v1y, d02 = v0x*v2x+v0y*v2y, d11 = v1x*v1x+v1y*v1y, d12 = v1x*v2x+v1y*v2y;
+  const inv = 1 / (d00*d11 - d01*d01);
+  if (!Number.isFinite(inv)) return false;
+  const u = (d11*d02 - d01*d12)*inv, v = (d00*d12 - d01*d02)*inv;
+  return u >= 0 && v >= 0 && u + v <= 1;
+}
+
+// Mouse Orbit / Pan / Zoom / Click-Pick
+let dragMode = null, dragStart = null, moved = false;
+canvas.addEventListener("pointerdown", e => {
+  canvas.setPointerCapture(e.pointerId);
+  dragMode = (e.button === 2 || e.shiftKey) ? "pan" : "orbit";
+  dragStart = { x: e.clientX, y: e.clientY, yaw: state.cam.yaw, pitch: state.cam.pitch, panX: state.cam.panX, panY: state.cam.panY };
+  moved = false;
+});
+canvas.addEventListener("pointermove", e => {
+  if (!dragMode || !dragStart) return;
+  const dx = e.clientX - dragStart.x, dy = e.clientY - dragStart.y;
+  if (Math.hypot(dx, dy) > 4) moved = true;
+  if (dragMode === "orbit") {
+    state.cam.yaw = dragStart.yaw - dx * 0.008;
+    state.cam.pitch = Math.max(-1.45, Math.min(1.45, dragStart.pitch - dy * 0.008));
+  } else {
+    state.cam.panX = dragStart.panX + dx; state.cam.panY = dragStart.panY + dy;
+  }
+  drawViewport();
+});
+canvas.addEventListener("pointerup", e => {
+  if (!moved) {
+    const rect = canvas.getBoundingClientRect();
+    const px = e.clientX - rect.left, py = e.clientY - rect.top;
+    let hit = null;
+    for (const t of state.screenTris) if (pointInTri(px, py, t.p0, t.p1, t.p2)) { hit = t.faceId; break; }
+    if (hit) selectFace(hit);
+    else { state.selectedFaceId = null; renderFeatureTree(); renderProperties(); drawViewport(); }
+  }
+  dragMode = null;
+});
+canvas.addEventListener("contextmenu", e => e.preventDefault());
+canvas.addEventListener("wheel", e => {
+  e.preventDefault();
+  state.cam.zoom = Math.max(2.2, Math.min(20, state.cam.zoom * (e.deltaY < 0 ? 1.12 : 0.89)));
+  drawViewport();
+}, { passive: false });
+
+// =============================================================================
+// 9. UI RENDERING & INTERACTIONS
+// =============================================================================
+let toastTimer = null;
+function showToast(msg, kind = "info") {
+  const el = document.getElementById("hud-toast");
+  el.textContent = msg;
+  el.className = "absolute bottom-3 left-1/2 -translate-x-1/2 px-3 py-1.5 rounded-md border text-xs font-medium shadow-md max-w-[90%] text-center";
+  el.style.backgroundColor = "var(--card)";
+  el.style.borderColor = kind === "warn" ? "var(--warning)" : "var(--primary)";
+  el.style.color = kind === "warn" ? "var(--warning)" : "var(--foreground)";
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => el.classList.add("hidden"), 3200);
+}
+function setStatus(msg) { document.getElementById("status-msg").textContent = msg; }
+
+function selectFace(fid) {
+  const f = FEATURE_MAP[fid];
+  if (!f) return;
+  if (!f.sel) {
+    showToast(`${f.name} ist eine nicht-analytische Freiform-/Torusfläche und für ISO-GPS gesperrt.`, "warn");
+    setStatus(`Gesperrt: ${f.name} kann nicht toleriert oder als Bezug verwendet werden.`);
+    return;
+  }
+  state.selectedFaceId = fid;
+  document.getElementById("hud-selection").textContent = `Ausgewählt: ${f.name}`;
+  renderFeatureTree(); renderProperties(); drawViewport();
+  setStatus(`Fläche ${f.name} ausgewählt.`);
+}
+
+function renderFeatureTree() {
+  const filter = document.getElementById("tree-filter").value.trim().toLowerCase();
+  const box = document.getElementById("feature-list");
+  box.innerHTML = "";
+  const datumByFace = {};
+  for (const lbl of ["A", "B", "C"]) if (state.datums[lbl]) datumByFace[state.datums[lbl]] = lbl;
+
+  for (const f of FEATURES) {
+    if (filter && !f.name.toLowerCase().includes(filter) && !TYPE_LABEL[f.type].toLowerCase().includes(filter)) continue;
+    const btn = document.createElement("button");
+    const isSel = f.id === state.selectedFaceId;
+    btn.className = `w-full text-left px-2 py-1.5 rounded flex items-center justify-between gap-1.5 transition cursor-pointer ${
+      isSel ? "bg-[var(--primary)]/20 border border-[var(--primary)]" : "hover:bg-[var(--content)] border border-transparent"
+    } ${f.sel ? "" : "opacity-55 italic"}`;
+    const badge = datumByFace[f.id] ? svgDatumBadge(datumByFace[f.id]) : "";
+    const typeCol = f.type === "plane" ? "text-sky-400" : f.type === "cylinder" ? "text-emerald-400" : f.type === "cone" ? "text-amber-400" : "text-[var(--muted-foreground)]";
+    btn.innerHTML = `
+      <span class="truncate">${f.name}</span>
+      <span class="flex items-center gap-1 shrink-0">
+        ${badge}
+        <span class="${typeCol} font-mono">${TYPE_LABEL[f.type].split(" ")[0]}</span>
+      </span>`;
+    btn.onclick = () => selectFace(f.id);
+    box.appendChild(btn);
+  }
+}
+
+function renderProperties() {
+  const el = document.getElementById("props-content");
+  const f = state.selectedFaceId ? FEATURE_MAP[state.selectedFaceId] : null;
+  if (!f) { el.innerHTML = `<p class="text-[var(--muted-foreground)]">Wähle eine analytische Fläche im 3D-Viewer oder in der Liste links aus.</p>`; return; }
+  const derivedEl = f.type === "plane" ? "Nominal-/Mittelebene" : "Abgeleitete Mittellinie (Strichpunktlinie DIN 128-24)";
+  const ttrs = f.type === "plane" ? "Ebene (sperrt 3 DOFs: Tz, Rx, Ry)" : f.type === "cylinder" ? "Zylinder (sperrt 4 DOFs: Tx, Ty, Rx, Ry)" : "Kegel (sperrt 5 DOFs: Tx, Ty, Tz, Rx, Ry)";
+  const rows = [
+    ["Face-ID", f.id],
+    ["Grundkörper", TYPE_LABEL[f.type]],
+    ["Abgeleitetes Element", derivedEl],
+    ["ISO-5459-Klasse", ttrs],
+    ["Ursprung (mm)", f.origin ? `(${f.origin.join(", ")})` : "—"],
+    ["Achse / Normale", f.axis ? `(${f.axis.join(", ")})` : "—"],
+    ["Durchmesser (mm)", f.radius ? `⌀${formatDinDecimal(f.radius*2)}` + (f.radiusEnd ? ` → ⌀${formatDinDecimal(f.radiusEnd*2)}` : "") : "—"],
+    ["Halber Öffnungswinkel", f.halfAngleDeg ? `${f.halfAngleDeg.toFixed(1).replace(".", ",")}°` : "—"],
+    ["Länge (mm)", f.length ? `${formatDinDecimal(f.length)}` : "—"],
+    ["Flächeninhalt (mm²)", `${f.area.toFixed(2).replace(".", ",")}`],
+  ];
+  el.innerHTML = `
+    <div class="bg-[var(--content)] border border-[var(--border)] rounded-md p-2.5 space-y-2">
+      <div class="font-semibold text-sm">${f.name}</div>
+      <table class="w-full text-xs">
+        ${rows.map(([k, v]) => `<tr class="border-b border-[var(--border)]/60"><td class="py-1 text-[var(--muted-foreground)]">${k}</td><td class="py-1 font-mono text-right">${v}</td></tr>`).join("")}
+      </table>
+    </div>`;
+}
+
+function populateSelects() {
+  for (const lbl of ["A", "B", "C"]) {
+    document.getElementById(`lbl-sym-${lbl}`).innerHTML = svgDatumBadge(lbl);
+  }
+  const selectable = FEATURES.filter(f => f.sel);
+  for (const lbl of ["A", "B", "C"]) {
+    const sel = document.getElementById(`datum-${lbl}`);
+    sel.innerHTML = `<option value="">— Kein Bezug —</option>` + selectable.map(f => `<option value="${f.id}">${f.name}</option>`).join("");
+    sel.onchange = () => { state.datums[lbl] = sel.value || null; onDrfChanged(); };
+  }
+  const tgt = document.getElementById("tol-target");
+  tgt.innerHTML = selectable.map(f => `<option value="${f.id}">${f.name}</option>`).join("");
+  tgt.value = "F011";
+}
+
+function onDrfChanged() {
+  for (const lbl of ["A", "B", "C"]) document.getElementById(`datum-${lbl}`).value = state.datums[lbl] || "";
+  const active = ["A","B","C"].filter(l => state.datums[l]).map(l => ({ label: l, fid: state.datums[l] }));
+  const drf = analyzeDrf(active);
+  document.getElementById("drf-rank").textContent = `Rang ${drf.rank}/6`;
+  document.querySelectorAll("#dof-pills .dof-pill").forEach(p => { p.dataset.locked = drf.locked.has(p.dataset.dof) ? "true" : "false"; });
+  const warnEl = document.getElementById("drf-warnings");
+  if (drf.warnings.length) { warnEl.textContent = "⚠ " + drf.warnings.join(" "); warnEl.classList.remove("hidden"); }
+  else warnEl.classList.add("hidden");
+  revalidateAll(); updateTolerancePreview(); renderToleranceTable(); renderFeatureTree(); drawViewport();
+}
+
+function updateTolerancePreview() {
+  const spec = {
+    targetId: document.getElementById("tol-target").value,
+    type: document.getElementById("tol-type").value,
+    value: parseFloat(document.getElementById("tol-val").value),
+    drfMode: document.getElementById("tol-drf").value,
+  };
+  document.getElementById("fcf-live-preview").innerHTML = htmlFcfFrame(spec, FEATURE_MAP[spec.targetId]);
+  const res = validateTolerance(spec, getDrfForMode(spec.drfMode));
+  const box = document.getElementById("tol-preview");
+  const icon = res.status === "Vollständig" ? "✓" : res.status === "Unvollständig" ? "⚠" : "✕";
+  box.textContent = `${icon} ${res.msg}`;
+  const col = res.status === "Vollständig" ? "var(--success)" : res.status === "Unvollständig" ? "var(--warning)" : "var(--error)";
+  box.style.borderColor = col; box.style.color = col;
+  box.style.backgroundColor = `color-mix(in srgb, ${col} 12%, transparent)`;
+}
+
+function addTolerance(targetId, type, value, drfMode) {
+  const spec = { id: `T${state.nextTolId++}`, targetId, type, value, drfMode, visible: true, validation: null };
+  spec.validation = validateTolerance(spec, getDrfForMode(drfMode));
+  if (!spec.validation.allowed) spec.visible = false;
+  state.tolerances.push(spec);
+  renderToleranceTable(); drawViewport();
+  return spec;
+}
+
+function renderToleranceTable() {
+  const body = document.getElementById("tol-table-body");
+  body.innerHTML = "";
+  if (!state.tolerances.length) {
+    body.innerHTML = `<tr><td colspan="5" class="py-3 text-center text-[var(--muted-foreground)]">Keine Toleranzen definiert.</td></tr>`;
+    return;
+  }
+  for (const t of state.tolerances) {
+    const tr = document.createElement("tr");
+    tr.className = "border-b border-[var(--border)]/60 hover:bg-[var(--card)] cursor-pointer";
+    const statusCol = t.validation.status === "Vollständig" ? "var(--success)" : t.validation.status === "Unvollständig" ? "var(--warning)" : "var(--error)";
+    tr.innerHTML = `
+      <td class="py-1.5 pr-1"><input type="checkbox" ${t.visible ? "checked" : ""} ${t.validation.allowed ? "" : "disabled"} class="accent-[var(--primary)]" /></td>
+      <td class="py-1.5 pr-1 font-mono">${t.targetId}</td>
+      <td class="py-1.5 pr-1">${htmlFcfFrame(t, FEATURE_MAP[t.targetId])}</td>
+      <td class="py-1.5 pr-1 font-medium" style="color:${statusCol}">${t.validation.status}</td>
+      <td class="py-1.5 text-right"><button class="del-tol px-1 text-[var(--muted-foreground)] hover:text-[var(--error)] cursor-pointer" title="Löschen">✕</button></td>`;
+    tr.querySelector("input").onchange = e => { e.stopPropagation(); t.visible = e.target.checked; drawViewport(); };
+    tr.querySelector(".del-tol").onclick = e => { e.stopPropagation(); state.tolerances = state.tolerances.filter(x => x.id !== t.id); renderToleranceTable(); drawViewport(); runAndRenderSolver(); };
+    tr.onclick = () => { document.getElementById("tol-detail-msg").textContent = `${t.targetId} (${TOL_LABEL[t.type]}): ${t.validation.msg}`; selectFace(t.targetId); };
+    body.appendChild(tr);
+  }
+}
+
+function runAndRenderSolver() {
+  state.probePoint = [
+    parseFloat(document.getElementById("probe-x").value) || 0,
+    parseFloat(document.getElementById("probe-y").value) || 0,
+    parseFloat(document.getElementById("probe-z").value) || 0,
+  ];
+  state.evalDir = document.getElementById("eval-dir").value.split(",").map(Number);
+  const cfg = {
+    targetPoint: state.probePoint, evalDir: state.evalDir,
+    nSamples: Math.max(1000, Math.min(50000, parseInt(document.getElementById("mc-n").value, 10) || 12000)),
+    mode: document.getElementById("mc-mode").value,
+    coneCoupling: document.getElementById("cone-coupling").checked,
+    workpieceTol: Math.max(0.001, parseFloat(document.getElementById("wp-tol").value) || 0.05),
+    gaugeU: Math.max(0, parseFloat(document.getElementById("gauge-u").value) || 0),
+  };
+  const active = state.tolerances.filter(t => t.validation && t.validation.allowed);
+  const report = runSdtSolver(active, cfg);
+  state.lastReport = report;
+  drawViewport();
+
+  const kpiBox = document.getElementById("solver-kpis");
+  const wcUm = (Math.max(Math.abs(report.wcMin), Math.abs(report.wcMax)) * 1000).toFixed(2).replace(".", ",");
+  const mc6sUm = (report.mcStd * 6 * 1000).toFixed(2).replace(".", ",");
+  const wcTiltMrad = (report.wcTilt * 1000).toFixed(3).replace(".", ",");
+  const wcTiltDeg = ((report.wcTilt * 180) / Math.PI).toFixed(4).replace(".", ",");
+  const mcStdUm = (report.mcStd * 1000).toFixed(2).replace(".", ",");
+  kpiBox.innerHTML = `
+    <div class="bg-[var(--content)] border border-[var(--border)] rounded-md p-2">
+      <div class="text-[var(--muted-foreground)]">Worst-Case Versatz</div>
+      <div class="text-sm font-mono font-bold mt-0.5">±${wcUm} µm</div>
+      <div class="text-[var(--muted-foreground)] font-mono">[${(report.wcMin*1000).toFixed(1).replace(".",",")}, +${(report.wcMax*1000).toFixed(1).replace(".",",")}] µm</div>
+    </div>
+    <div class="bg-[var(--content)] border border-[var(--border)] rounded-md p-2">
+      <div class="text-[var(--muted-foreground)]">Max. Kippwinkel (WC)</div>
+      <div class="text-sm font-mono font-bold mt-0.5">${wcTiltMrad} mrad</div>
+      <div class="text-[var(--muted-foreground)] font-mono">${wcTiltDeg}° · MC max ${(report.tiltMax*1000).toFixed(3).replace(".",",")} mrad</div>
+    </div>
+    <div class="bg-[var(--content)] border border-[var(--border)] rounded-md p-2">
+      <div class="text-[var(--muted-foreground)]">Monte-Carlo Standardabw.</div>
+      <div class="text-sm font-mono font-bold mt-0.5">σ = ${mcStdUm} µm</div>
+      <div class="text-[var(--muted-foreground)] font-mono">6σ = ${mc6sUm} µm (N=${cfg.nSamples.toLocaleString("de-DE")})</div>
+    </div>
+    <div class="bg-[var(--content)] border border-[var(--border)] rounded-md p-2">
+      <div class="text-[var(--muted-foreground)]">Aktive Toleranzen</div>
+      <div class="text-sm font-mono font-bold mt-0.5">${active.length} / ${state.tolerances.length}</div>
+      <div class="text-[var(--muted-foreground)]">Unvollständige ignoriert</div>
+    </div>`;
+
+  const gr = report.golden, grBox = document.getElementById("golden-rule-box"), ok = gr.passStat, col = ok ? "var(--success)" : "var(--error)";
+  grBox.style.borderColor = col; grBox.style.backgroundColor = `color-mix(in srgb, ${col} 12%, transparent)`;
+  grBox.innerHTML = `
+    <div class="font-semibold flex items-center justify-between" style="color:${col}">
+      <span>Goldene Regel (U ≤ T/10 = ${(gr.limit*1000).toFixed(2).replace(".",",")} µm)</span>
+      <span>${ok ? "✓ ERFÜLLT (Stat.)" : "✕ ÜBERSCHRITTEN"}</span>
+    </div>
+    <div class="mt-1 font-mono text-[var(--foreground)]">
+      Statistisch (2σ + u<sub>Messuhr</sub>): <b>${(gr.uStat*1000).toFixed(2).replace(".",",")} µm</b> (${gr.passStat ? "OK" : "NOK"}) ·
+      Worst-Case: <b>${(gr.uWc*1000).toFixed(2).replace(".",",")} µm</b> (${gr.passWc ? "OK" : "NOK"})
+    </div>`;
+
+  const cBody = document.getElementById("contrib-body");
+  cBody.innerHTML = "";
+  if (!report.contribs.length) {
+    cBody.innerHTML = `<tr><td colspan="5" class="py-2 text-center text-[var(--muted-foreground)]">Keine vollständigen Toleranzen aktiv.</td></tr>`;
+  } else {
+    for (const c of report.contribs) {
+      const tr = document.createElement("tr");
+      tr.className = "border-b border-[var(--border)]/60";
+      const wUm = (Math.max(Math.abs(c.wcMin), Math.abs(c.wcMax)) * 1000).toFixed(2).replace(".", ",");
+      tr.innerHTML = `
+        <td class="py-1 pr-1 font-mono">${c.spec.targetId}</td>
+        <td class="py-1 pr-1"><span class="inline-flex items-center gap-1">${svgTolSymbol(c.spec.type, 13)}</span></td>
+        <td class="py-1 pr-1 font-mono">±${wUm}</td>
+        <td class="py-1 pr-1 font-mono">${(c.wcTilt*1000).toFixed(3).replace(".", ",")}</td>
+        <td class="py-1">
+          <div class="flex items-center gap-1.5">
+            <div class="flex-1 h-2 rounded bg-[var(--card)] overflow-hidden border border-[var(--border)]">
+              <div class="h-full bg-[var(--primary)]" style="width:${Math.min(100, c.varShare).toFixed(1)}%"></div>
+            </div>
+            <span class="font-mono w-10 text-right">${c.varShare.toFixed(1).replace(".", ",")}%</span>
+          </div>
+        </td>`;
+      cBody.appendChild(tr);
+    }
+  }
+  drawHistogram(report);
+  setStatus(`SDT-Analyse abgeschlossen: ${active.length} aktive Toleranzen (N = ${cfg.nSamples.toLocaleString("de-DE")}).`);
+}
+
+function drawHistogram(report) {
+  const hc = document.getElementById("hist-canvas"), hctx = hc.getContext("2d");
+  const rect = hc.getBoundingClientRect(), dpr = window.devicePixelRatio || 1;
+  hc.width = Math.max(1, Math.round(rect.width * dpr)); hc.height = Math.max(1, Math.round(rect.height * dpr));
+  const w = rect.width, h = rect.height;
+  hctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  const theme = getThemeColors();
+  hctx.clearRect(0, 0, w, h);
+
+  const samples = report.samples;
+  const maxAbs = Math.max(Math.abs(report.wcMin), Math.abs(report.wcMax), report.golden.limit, 1e-4) * 1.1;
+  const bins = 36, counts = new Int32Array(bins);
+  for (let i = 0; i < samples.length; i++) {
+    const idx = Math.floor(((samples[i] + maxAbs) / (2 * maxAbs)) * bins);
+    if (idx >= 0 && idx < bins) counts[idx]++;
+  }
+  const maxC = Math.max(1, ...counts), padL = 8, padR = 8, padT = 14, padB = 18, pw = w - padL - padR, ph = h - padT - padB, bw = pw / bins;
+  hctx.fillStyle = theme.primary; hctx.globalAlpha = 0.72;
+  for (let i = 0; i < bins; i++) {
+    const bh = (counts[i] / maxC) * ph;
+    hctx.fillRect(padL + i * bw + 0.5, padT + ph - bh, Math.max(1, bw - 1), bh);
+  }
+  hctx.globalAlpha = 1;
+  const toX = v => padL + ((v + maxAbs) / (2 * maxAbs)) * pw;
+  hctx.strokeStyle = "#f59e0b"; hctx.setLineDash([3, 3]); hctx.lineWidth = 1.2;
+  for (const sgn of [-1, 1]) {
+    const x = toX(sgn * report.golden.limit);
+    hctx.beginPath(); hctx.moveTo(x, padT); hctx.lineTo(x, padT + ph); hctx.stroke();
+  }
+  hctx.setLineDash([]);
+  hctx.fillStyle = theme.muted; hctx.font = "11px ui-monospace, monospace";
+  hctx.fillText(`-${(maxAbs*1000).toFixed(1).replace(".",",")} µm`, padL, h - 4);
+  hctx.textAlign = "center"; hctx.fillText("0", toX(0), h - 4);
+  hctx.textAlign = "right"; hctx.fillText(`+${(maxAbs*1000).toFixed(1).replace(".",",")} µm`, w - padR, h - 4);
+  hctx.textAlign = "left";
+  document.getElementById("hist-meta").textContent = `±T/10 = ±${(report.golden.limit*1000).toFixed(1).replace(".",",")} µm`;
+}
+
+// =============================================================================
+// 10. EVENT WIRING & DEMO PRESET
+// =============================================================================
+function loadDemoPreset() {
+  state.tolerances = []; state.nextTolId = 1;
+  state.datums = { A: "F005", B: "F003", C: "F007" };
+  onDrfChanged();
+  addTolerance("F005", "flatness", 0.004, "NONE");
+  addTolerance("F009", "position", 0.010, "A|B");
+  addTolerance("F011", "coaxiality", 0.008, "B");
+  addTolerance("F011", "perpendicularity", 0.006, "A");
+  addTolerance("F011", "position", 0.012, "A"); // Unvollstaendig (fehlen Tx, Ty)
+  runAndRenderSolver();
+  setStatus("Demo geladen: DIN-Bezugssymbole A|B|C, Strichpunkt-Mittellinie, 4 Toleranzrahmen/Zonen + 1 unvollständiger Fall.");
+}
+
+document.getElementById("btn-demo").onclick = loadDemoPreset;
+document.getElementById("btn-reset-gdt").onclick = () => {
+  state.tolerances = []; state.datums = { A: null, B: null, C: null };
+  onDrfChanged(); runAndRenderSolver();
+  setStatus("Bezüge und Toleranzen zurückgesetzt.");
+};
+document.querySelectorAll(".view-btn").forEach(btn => {
+  btn.onclick = () => {
+    const v = btn.dataset.view;
+    state.cam.panX = 0; state.cam.panY = 0;
+    if (v === "iso") { state.cam.yaw = 0.72; state.cam.pitch = 0.42; state.cam.zoom = 5.8; }
+    if (v === "front") { state.cam.yaw = 0; state.cam.pitch = 0; state.cam.zoom = 6.2; }
+    if (v === "top") { state.cam.yaw = 0; state.cam.pitch = 1.45; state.cam.zoom = 6.5; }
+    if (v === "right") { state.cam.yaw = Math.PI / 2; state.cam.pitch = 0; state.cam.zoom = 6.2; }
+    drawViewport();
+  };
+});
+function wireToggle(id, prop) {
+  const btn = document.getElementById(id);
+  btn.onclick = () => {
+    state[prop] = !state[prop];
+    btn.dataset.on = String(state[prop]);
+    btn.style.borderColor = state[prop] ? "var(--primary)" : "var(--border)";
+    btn.style.color = state[prop] ? "var(--primary)" : "var(--foreground)";
+    drawViewport();
+  };
+}
+wireToggle("btn-edges", "showEdges");
+wireToggle("btn-xray", "translucent");
+wireToggle("btn-centerlines", "showCenterlines");
+wireToggle("btn-datums", "showDatumLabels");
+wireToggle("btn-fcf3d", "showFcf3D");
+
+document.querySelectorAll(".tab-btn").forEach(btn => {
+  btn.onclick = () => {
+    document.querySelectorAll(".tab-btn").forEach(b => b.dataset.active = "false");
+    btn.dataset.active = "true";
+    const tab = btn.dataset.tab;
+    ["props", "gdt", "solver"].forEach(id => document.getElementById(`tab-${id}`).classList.toggle("hidden", id !== tab));
+    if (tab === "solver" && state.lastReport) setTimeout(() => drawHistogram(state.lastReport), 30);
+  };
+});
+document.getElementById("tree-filter").oninput = renderFeatureTree;
+document.querySelectorAll("[data-assign-datum]").forEach(btn => {
+  btn.onclick = () => {
+    if (!state.selectedFaceId) { showToast("Bitte zuerst eine analytische Fläche im 3D-Viewer anklicken.", "warn"); return; }
+    state.datums[btn.dataset.assignDatum] = state.selectedFaceId;
+    onDrfChanged();
+  };
+});
+document.getElementById("btn-assign-target").onclick = () => {
+  if (!state.selectedFaceId) { showToast("Bitte zuerst eine analytische Fläche im 3D-Viewer anklicken.", "warn"); return; }
+  document.getElementById("tol-target").value = state.selectedFaceId;
+  updateTolerancePreview();
+};
+["tol-target", "tol-type", "tol-val", "tol-drf"].forEach(id => {
+  document.getElementById(id).addEventListener("input", updateTolerancePreview);
+  document.getElementById(id).addEventListener("change", updateTolerancePreview);
+});
+document.getElementById("btn-add-tol").onclick = () => {
+  const targetId = document.getElementById("tol-target").value;
+  const type = document.getElementById("tol-type").value;
+  const val = parseFloat(document.getElementById("tol-val").value);
+  const drfMode = document.getElementById("tol-drf").value;
+  const t = addTolerance(targetId, type, val, drfMode);
+  if (t.validation.allowed) showToast(`✓ ${targetId} ${TOL_LABEL[type]} hinzugefügt (3D-Zone & Toleranzrahmen aktiv).`);
+  else showToast(`⚠ ${targetId} als '${t.validation.status}' eingetragen (keine 3D-Zone).`, "warn");
+  runAndRenderSolver();
+};
+document.getElementById("scale-slider").oninput = e => {
+  state.scaleFactor = parseInt(e.target.value, 10);
+  document.getElementById("scale-label").textContent = `${state.scaleFactor}x`;
+  drawViewport();
+};
+document.querySelectorAll(".probe-preset").forEach(btn => {
+  btn.onclick = () => {
+    const [x, y, z] = btn.dataset.probe.split(",");
+    document.getElementById("probe-x").value = x;
+    document.getElementById("probe-y").value = y;
+    document.getElementById("probe-z").value = z;
+    runAndRenderSolver();
+  };
+});
+document.getElementById("btn-run-sdt").onclick = runAndRenderSolver;
+window.addEventListener("resize", () => { drawViewport(); if (state.lastReport && !document.getElementById("tab-solver").classList.contains("hidden")) drawHistogram(state.lastReport); });
+window.addEventListener("themechange", () => { drawViewport(); if (state.lastReport) drawHistogram(state.lastReport); });
+
+populateSelects();
+loadDemoPreset();
+</script>
+</body>
+</html>
