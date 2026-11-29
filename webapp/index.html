@@ -1,0 +1,298 @@
+<!doctype html>
+<html lang="de" data-theme="dark">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>GD&amp;T Studio 3D – DIN EN ISO 1101 / 5459 Toleranzanalyse</title>
+  </head>
+  <body>
+    <div class="app-shell">
+      <!-- TOP WORKBENCH TOOLBAR -->
+      <header class="topbar">
+        <div class="brand">
+          <span class="brand-mark">⏥</span>
+          <div>
+            <h1>GD&amp;T Studio 3D</h1>
+            <div class="brand-sub">DIN EN ISO 1101 · 5459 · SDT</div>
+          </div>
+        </div>
+
+        <div class="tb-group">
+          <input
+            type="file"
+            id="step-file-input"
+            accept=".step,.stp,.STEP,.STP"
+            hidden
+          />
+          <button type="button" id="btn-upload-step" class="btn btn-primary" title="Eigene CAD-STEP-Datei (.step / .stp) laden">
+            ⬆ STEP laden
+          </button>
+          <select id="model-select" class="tb-select" title="Vorinstalliertes Referenzmodell wählen"></select>
+        </div>
+
+        <div class="tb-group">
+          <button type="button" class="btn btn-sm" data-cam="iso" title="Isometrische Ansicht">Iso</button>
+          <button type="button" class="btn btn-sm" data-cam="front" title="Vorderansicht">Front</button>
+          <button type="button" class="btn btn-sm" data-cam="right" title="Seitenansicht rechts">Rechts</button>
+          <button type="button" class="btn btn-sm" data-cam="top" title="Draufsicht (+90°)">Oben</button>
+          <button type="button" class="btn btn-sm" data-cam="bottom" title="Unteransicht (-90°)">Unten</button>
+          <button type="button" id="btn-proj" class="btn btn-sm btn-toggle active" title="Orthografische / Perspektivische Projektion umschalten">
+            Ortho
+          </button>
+        </div>
+
+        <div class="tb-group">
+          <button type="button" id="tog-zones" class="btn btn-sm btn-toggle active" title="Einzelne 3D-Toleranzzonen anzeigen">
+            Zonen
+          </button>
+          <button type="button" id="tog-combined" class="btn btn-sm btn-toggle active" title="Kombinierte 3D-Toleranzzone (Stackup / Hüllkörper)">
+            ∑ Kombiniert
+          </button>
+          <button type="button" id="tog-assoc" class="btn btn-sm btn-toggle active-green" title="Abgeleitete Bezugselemente nach DIN EN ISO 5459 (Prüfplatte & Kontaktpunkte)">
+            ◫ Bezugs-Ersatz
+          </button>
+          <button type="button" id="tog-axes" class="btn btn-sm btn-toggle active" title="Abgeleitete Mittellinien (DIN ISO 128-24)">
+            A-Linien
+          </button>
+          <button type="button" id="tog-fcf" class="btn btn-sm btn-toggle active" title="DIN-Toleranzrahmen im 3D-Viewport einblenden">
+            DIN-Rahmen
+          </button>
+          <button type="button" id="tog-probe" class="btn btn-sm btn-toggle" title="SDT-Messvektor (Tastpunkt & Prüfrichtung der Monte-Carlo-Analyse) ein-/ausblenden">
+            ↗ Messvektor
+          </button>
+        </div>
+
+        <div class="tb-group">
+          <button type="button" id="btn-theme" class="btn btn-sm" title="Hell / Dunkel umschalten">
+            ☀ Hell
+          </button>
+        </div>
+      </header>
+
+      <!-- MAIN 3-COLUMN WORKBENCH -->
+      <main class="workbench">
+        <!-- LEFT DOCK COLUMN -->
+        <aside id="dock-left" class="dock-col left" data-col="left">
+          <!-- Panel 1: Element Tree -->
+          <section class="panel" id="panel-tree" data-panel="tree">
+            <div class="panel-head">
+              <span class="panel-grip" draggable="true" title="Panel verschieben">⋮⋮</span>
+              <span class="panel-title">Geometrieelemente</span>
+              <span class="panel-badge" id="tree-count">0</span>
+              <button type="button" class="panel-head-btn" data-swap="tree" title="In andere Spalte verschieben">⇄</button>
+              <button type="button" class="panel-head-btn" data-collapse="tree" title="Ein-/Ausklappen">▾</button>
+            </div>
+            <div class="panel-body">
+              <div id="feature-tree" class="tree-list"></div>
+              <div style="font-size: 10.5px; color: var(--text-muted)">
+                Tipp: <strong>Rechtsklick</strong> im 3D-Modell verteilt Bezüge &amp; Toleranzen. <strong>Shift + Klick</strong> wählt durch verdeckende Flächen hindurch.
+              </div>
+            </div>
+          </section>
+
+          <!-- Panel 2: Datum Reference Frame (ISO 5459) -->
+          <section class="panel" id="panel-drf" data-panel="drf">
+            <div class="panel-head">
+              <span class="panel-grip" draggable="true" title="Panel verschieben">⋮⋮</span>
+              <span class="panel-title">Bezugssystem (ISO 5459)</span>
+              <span class="panel-badge" id="drf-dof-badge">0/6 DOF</span>
+              <button type="button" class="panel-head-btn" data-swap="drf" title="In andere Spalte verschieben">⇄</button>
+              <button type="button" class="panel-head-btn" data-collapse="drf" title="Ein-/Ausklappen">▾</button>
+            </div>
+            <div class="panel-body">
+              <div id="drf-slots" class="drf-slots"></div>
+              <div class="dof-pills" id="drf-dof-pills"></div>
+              <div id="drf-assoc-summary"></div>
+              <div id="drf-warnings"></div>
+            </div>
+          </section>
+        </aside>
+
+        <!-- CENTER 3D STAGE + BLENDER PLAYBACK BAR -->
+        <section class="center-stage">
+          <div id="viewport-wrap" class="viewport-wrap">
+            <div class="vp-status-pill" id="vp-status">Bereit</div>
+            <div class="vp-hint-pill">
+              LMB: Drehen · RMB-Ziehen: Pan · RMB-Klick: Menü · Shift+Klick: Durchklicken
+            </div>
+            <div id="step-drop-overlay" class="step-drop-overlay">
+              <strong>STEP-Datei hier ablegen (.step / .stp)</strong>
+              <span>Automatische Flächen- &amp; Achserkennung (OpenCascade B-Rep)</span>
+            </div>
+          </div>
+
+          <!-- BLENDER-STYLE DEFORMATION PLAYBACK BAR -->
+          <div class="playback-bar">
+            <div class="playback-row">
+              <button type="button" id="btn-deform-toggle" class="btn btn-sm btn-toggle active" title="Asymmetrische 3D-Formverformung aktivieren">
+                〰 Verformung An
+              </button>
+              <button type="button" id="btn-play" class="btn btn-sm btn-primary" title="Ping-Pong-Animation starten / pausieren (Leertaste)">
+                ▶ Play
+              </button>
+              <button type="button" id="btn-phase-reset" class="btn btn-sm btn-icon" title="Phase zurücksetzen">↺</button>
+
+              <input
+                type="range"
+                id="sl-phase"
+                class="pb-phase-slider"
+                min="0"
+                max="1"
+                step="0.005"
+                value="0.22"
+                title="Animationsphase (0–1)"
+              />
+
+              <label class="pb-slider-group" title="Visuelle Überhöhung (Zonen & Oberfläche synchron skaliert)">
+                Überhöhung
+                <input type="range" id="sl-amp" min="15" max="220" step="5" value="85" />
+                <span class="pb-mono" id="val-amp">85×</span>
+              </label>
+
+              <label class="pb-slider-group" title="Ausnutzung der Toleranzzone (streng < 100%)">
+                Stärke
+                <input type="range" id="sl-strength" min="0" max="1" step="0.02" value="0.92" />
+                <span class="pb-mono" id="val-strength">92%</span>
+              </label>
+
+              <span class="pb-util-badge" id="pb-util">In Zone ✓</span>
+
+              <button type="button" id="btn-manual-sliders" class="btn btn-sm" title="Manuelle Welle / Kippung / Achsbiegung einblenden">
+                ⚙ Fein
+              </button>
+            </div>
+
+            <div class="playback-manual" id="playback-manual">
+              <label class="pb-slider-group">
+                Welle (asym.)
+                <input type="range" id="sl-wave" min="-1" max="1" step="0.05" value="0.9" />
+                <span class="pb-mono" id="val-wave">+0,90</span>
+              </label>
+              <label class="pb-slider-group">
+                Kippung
+                <input type="range" id="sl-tilt" min="-1" max="1" step="0.05" value="0.75" />
+                <span class="pb-mono" id="val-tilt">+0,75</span>
+              </label>
+              <label class="pb-slider-group">
+                Achsbiegung
+                <input type="range" id="sl-bend" min="-1" max="1" step="0.05" value="0.8" />
+                <span class="pb-mono" id="val-bend">+0,80</span>
+              </label>
+              <label class="pb-slider-group">
+                Tempo
+                <input type="range" id="sl-speed" min="0.1" max="1.6" step="0.1" value="0.4" />
+                <span class="pb-mono" id="val-speed">0,4×</span>
+              </label>
+            </div>
+          </div>
+        </section>
+
+        <!-- RIGHT DOCK COLUMN -->
+        <aside id="dock-right" class="dock-col right" data-col="right">
+          <!-- Panel 3: Tolerance Editor (Context-Sensitive) -->
+          <section class="panel" id="panel-editor" data-panel="editor">
+            <div class="panel-head">
+              <span class="panel-grip" draggable="true" title="Panel verschieben">⋮⋮</span>
+              <span class="panel-title">Toleranz zuweisen</span>
+              <button type="button" class="panel-head-btn" data-swap="editor" title="In andere Spalte verschieben">⇄</button>
+              <button type="button" class="panel-head-btn" data-collapse="editor" title="Ein-/Ausklappen">▾</button>
+            </div>
+            <div class="panel-body">
+              <div class="form-row">
+                <label class="form-label" for="tol-target">
+                  <span>Zielelement</span>
+                  <span style="font-weight: 400">synchron mit 3D</span>
+                </label>
+                <select id="tol-target" class="form-select"></select>
+              </div>
+
+              <div class="form-row">
+                <span class="form-label">
+                  <span>Toleranzart (kontextsensitiv)</span>
+                  <span id="tol-compat-hint" style="font-weight: 400"></span>
+                </span>
+                <div id="tol-type-grid" class="tol-type-grid"></div>
+              </div>
+
+              <div class="form-row">
+                <label class="form-label" for="tol-val">
+                  <span>Toleranzwert (mm)</span>
+                  <span id="tol-val-um" class="pb-mono">20 µm</span>
+                </label>
+                <input
+                  type="number"
+                  id="tol-val"
+                  class="form-input form-input-mono"
+                  min="0.001"
+                  max="5"
+                  step="0.005"
+                  value="0.020"
+                />
+                <div class="preset-row" id="tol-presets"></div>
+              </div>
+
+              <div class="form-row" id="tol-drf-row">
+                <span class="form-label">
+                  <span>Bezugssystem (DRF)</span>
+                  <span id="tol-drf-hint" style="font-weight: 400"></span>
+                </span>
+                <div class="drf-pick-row" id="tol-drf-picks"></div>
+              </div>
+
+              <button type="button" id="btn-add-tol" class="btn btn-primary">
+                + Toleranz hinzufügen
+              </button>
+            </div>
+          </section>
+
+          <!-- Panel 4: Active Tolerances (Inline-Editable DIN FCFs) -->
+          <section class="panel" id="panel-list" data-panel="list">
+            <div class="panel-head">
+              <span class="panel-grip" draggable="true" title="Panel verschieben">⋮⋮</span>
+              <span class="panel-title">Aktive Toleranzen (DIN)</span>
+              <span class="panel-badge" id="tol-count">0</span>
+              <button type="button" class="panel-head-btn" data-swap="list" title="In andere Spalte verschieben">⇄</button>
+              <button type="button" class="panel-head-btn" data-collapse="list" title="Ein-/Ausklappen">▾</button>
+            </div>
+            <div class="panel-body">
+              <div id="tol-list" class="tol-list"></div>
+            </div>
+          </section>
+
+          <!-- Panel 5: Combined 3D Zone (Stackup Envelope) -->
+          <section class="panel" id="panel-envelope" data-panel="envelope">
+            <div class="panel-head">
+              <span class="panel-grip" draggable="true" title="Panel verschieben">⋮⋮</span>
+              <span class="panel-title">∑ Kombinierte 3D-Zone</span>
+              <button type="button" class="panel-head-btn" data-swap="envelope" title="In andere Spalte verschieben">⇄</button>
+              <button type="button" class="panel-head-btn" data-collapse="envelope" title="Ein-/Ausklappen">▾</button>
+            </div>
+            <div class="panel-body" id="envelope-body"></div>
+          </section>
+
+          <!-- Panel 6: SDT Monte-Carlo & Golden Rule -->
+          <section class="panel" id="panel-sdt" data-panel="sdt">
+            <div class="panel-head">
+              <span class="panel-grip" draggable="true" title="Panel verschieben">⋮⋮</span>
+              <span class="panel-title">SDT-Analyse &amp; Histogramm</span>
+              <button type="button" class="panel-head-btn" data-swap="sdt" title="In andere Spalte verschieben">⇄</button>
+              <button type="button" class="panel-head-btn" data-collapse="sdt" title="Ein-/Ausklappen">▾</button>
+            </div>
+            <div class="panel-body" id="sdt-body"></div>
+          </section>
+        </aside>
+      </main>
+    </div>
+
+    <!-- 3D RIGHT-CLICK CONTEXT MENU -->
+    <div id="ctx-menu" class="ctx-menu" role="menu" aria-label="3D-Kontextmenü"></div>
+
+    <!-- INLINE FCF CELL EDIT POPOVER -->
+    <div id="inline-popover" class="inline-popover" role="dialog" aria-label="Toleranz bearbeiten"></div>
+
+    <!-- TOAST -->
+    <div id="toast" class="toast" role="status" aria-live="polite"></div>
+
+    <script type="module" src="/src/main.ts"></script>
+  </body>
+</html>

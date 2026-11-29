@@ -1,12 +1,35 @@
-# Standalone 3D-GD&T-Toleranzanalyse & Zonen-Visualisierung
+# 3D GD&T Studio – Toleranzanalyse & Zonen-Visualisierung
 
-Standalone-Desktop-Anwendung in Python zur normkonformen 3D-Form- und Lagetoleranzanalyse (ISO GPS / ISO 1101 / ISO 5459) mit strikter Freiheitsgrad-Validierung (TTRS), bedingter 3D-Toleranzzonen-Visualisierung sowie Worst-Case- und Monte-Carlo-Abweichungsberechnung mittels Small Displacement Torsors (SDT).
+Modulare **Web-App** (`webapp/`, Vite + TypeScript + Three.js + OpenCascade-WASM `occt-import-js`) sowie ergänzende **Python-Desktop-Anwendung** (`src/`) zur normkonformen 3D-Form- und Lagetoleranzanalyse nach **DIN EN ISO 1101 / 5459**.
+
+## Web-App starten (`webapp/`)
+
+```bash
+cd webapp
+npm install          # kopiert automatisch occt-import-js.wasm nach public/
+npm run dev          # lokaler Dev-Server mit Hot-Reload
+npm test             # Vitest Unit-Tests (inkl. echtem OpenCascade-WASM STEP-Import)
+npm run build        # Produktions-Build für GitHub Pages (webapp/dist/)
+npm run build:preview # Einzeldatei-HTML-Vorschau ohne externe Abhängigkeiten
+```
+
+### Automatisches GitHub-Pages-Deployment
+
+Der Workflow [`.github/workflows/deploy-pages.yml`](.github/workflows/deploy-pages.yml) testet und baut `webapp/dist` bei jedem Push auf `main` automatisch. Auf GitHub genügt unter **Settings → Pages → Build and deployment → Source: GitHub Actions** einmalig zu aktivieren.
 
 ## Projektstruktur
 
 ```text
 gdt-analyzer/
-├── pyproject.toml                   # Packaging (src-Layout), Abhängigkeiten, pytest & ruff
+├── .github/workflows/
+│   └── deploy-pages.yml             # Automatisches GitHub-Pages-Deployment der Web-App
+├── webapp/                          # Haupt-Web-App (Vite + TypeScript + Three.js + OpenCascade-WASM)
+│   ├── src/cad/                     # STEP-Import (WASM + ASCII-Fallback), B-Rep-Klassifikation, Referenzmodelle
+│   ├── src/gdt/                     # DIN-Symbole, 6-DOF-Validator, Kombinierte Zone, ISO-5459-Kinematik, SDT-Solver
+│   ├── src/viewer/                  # Three.js WebGL 3D-Viewport + 2D-DIN-HUD + Shift-Durchklick-Raycasting
+│   ├── src/ui/                      # AppController (Dock-Panels, Kontextmenü, Inline-DIN-FCF, Playback-Leiste)
+│   └── src/__tests__/               # Vitest-Testsuite
+├── pyproject.toml                   # Python-Desktop-Packaging (src-Layout), pytest & ruff
 ├── requirements.txt                 # Direkte pip-Abhängigkeiten
 ├── data/
 │   └── sample_models/
