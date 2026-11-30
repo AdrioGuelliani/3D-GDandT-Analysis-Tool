@@ -86,7 +86,9 @@ export class AppController {
 
   private toastTimer: number | null = null;
   private lastAnimTime = performance.now();
+  private lastAssocUiUpdate = 0;
   private animRafId = 0;
+  private treeFilterQuery = '';
 
   constructor() {
     const vpWrap = this.el<HTMLElement>('viewport-wrap');
@@ -104,6 +106,12 @@ export class AppController {
     this.bindStepDropzone();
     this.bindGlobalShortcuts();
     this.syncHostTheme();
+
+    const filterInp = document.getElementById('tree-filter') as HTMLInputElement | null;
+    filterInp?.addEventListener('input', () => {
+      this.treeFilterQuery = filterInp.value.trim().toLowerCase();
+      this.renderFeatureTree();
+    });
 
     // Load default built-in cylinder model with starter GD&T configuration
     this.model = BUILTIN_MODELS[0].create();
@@ -125,11 +133,14 @@ export class AppController {
     this.toastTimer = window.setTimeout(() => t.classList.remove('visible'), 2800);
   }
 
-  private populateModelSelect(): void {
+  private populateModelSelect(customFileName?: string): void {
     const sel = this.el<HTMLSelectElement>('model-select');
-    sel.innerHTML = BUILTIN_MODELS.map(
-      (m) => `<option value="${m.id}">${m.label}</option>`,
-    ).join('');
+    const customOpt = customFileName
+      ? `<option value="__custom__">📄 ${escapeHtml(customFileName)}</option>`
+      : '';
+    sel.innerHTML =
+      customOpt
+      + BUILTIN_MODELS.map((m) => `<option value="${m.id}">${escapeHtml(m.label)}</option>`).join('');
   }
 
   private applyModel(model: CadModel, presetKey?: string): void {
@@ -138,6 +149,17 @@ export class AppController {
     this.tolerances = [];
     this.nextTolId = 1;
     this.envelopeTargetOverride = null;
+    this.treeFilterQuery = '';
+    const filterInp = document.getElementById('tree-filter') as HTMLInputElement | null;
+    if (filterInp) filterInp.value = '';
+
+    if (presetKey) {
+      this.populateModelSelect();
+      this.el<HTMLSelectElement>('model-select').value = presetKey;
+    } else {
+      this.populateModelSelect(model.name);
+      this.el<HTMLSelectElement>('model-select').value = '__custom__';
+    }
 
     if (presetKey === 'zylinder') {
       this.datums = { A: 'F003', B: null, C: null };
@@ -210,6 +232,10 @@ export class AppController {
       this.el<HTMLElement>('vp-status').textContent = `${this.model.name}`;
     }
     this.refreshAll(true);
+    if (id) {
+      const item = document.querySelector<HTMLElement>(`#feature-tree .tree-item[data-feat-id="${id}"]`);
+      item?.scrollIntoView({ block: 'nearest' });
+    }
   }
 
   private handleViewportHover(id: string | null): void {
@@ -304,6 +330,7 @@ export class AppController {
     const container = this.el<HTMLElement>('feature-tree');
     const selectables = this.model.features.filter((f) => f.selectable);
     this.el<HTMLElement>('tree-count').textContent = String(selectables.length);
+    const q = this.treeFilterQuery;
 
     const byPart = new Map<string, CadFeature[]>();
     for (const f of this.model.features) {
@@ -321,9 +348,14 @@ export class AppController {
       freeform: '#475569',
     };
 
+    const matchesQuery = (f: CadFeature): boolean => {
+      if (!q) return true;
+      const hay = `${f.id} ${f.name} ${f.partName} ${f.type}`.toLowerCase();
+      return hay.includes(q);
+    };
+
     let html = '';
     for (const [partName, feats] of byPart.entries()) {
-      html += `<div class="tree-part-head"><span>${escapeHtml(partName)}</span><span>${feats.filter((x) => !x.derived).length} Flächen</span></div>`;
       // Group integral features with their derived centerline right below them!
       const integral = feats.filter((f) => !f.derived);
       const derivedByParent = new Map<string, CadFeature[]>();
@@ -336,10 +368,15 @@ export class AppController {
 
       const ordered: CadFeature[] = [];
       for (const f of integral) {
-        ordered.push(f);
-        const kids = derivedByParent.get(f.id);
-        if (kids) ordered.push(...kids);
+        const kids = derivedByParent.get(f.id) ?? [];
+        if (!q || matchesQuery(f) || kids.some(matchesQuery)) {
+          ordered.push(f);
+          ordered.push(...kids);
+        }
       }
+      if (ordered.length === 0) continue;
+
+      html += `<div class="tree-part-head"><span>${escapeHtml(partName)}</span><span>${feats.filter((x) => !x.derived).length} Flächen</span></div>`;
 
       for (const f of ordered) {
         const isSel = f.id === this.selectedId;
@@ -363,6 +400,9 @@ export class AppController {
           + (tolCount > 0 ? `<span class="panel-badge">${tolCount}</span>` : '')
           + `</span></button>`;
       }
+    }
+    if (!html) {
+      html = `<div style="color:var(--text-muted); font-size:11px; padding:6px 2px;">Keine Elemente für „${escapeHtml(q)}“ gefunden.</div>`;
     }
     container.innerHTML = html;
 
@@ -404,6 +444,28 @@ export class AppController {
   }
 
   /* ==================== RENDER: DRF & ISO 5459 ==================== */
+  private renderAssocSummary(): void {
+    const tel = this.viewport.getTelemetry();
+    const assocEl = this.el<HTMLElement>('drf-assoc-summary');
+    if (this.deform.showAssocDatums && (tel.assocPlanes.length > 0 || tel.assocAxes.length > 0)) {
+      const lines: string[] = [];
+      for (const ap of tel.assocPlanes) {
+        lines.push(
+          `<div><strong>◫ Bezug ${ap.label} (${ap.featId})</strong>: Prüfplatte berührt ${ap.contactPoints.length} Hochpunkte · Kippung ${formatDinDecimal(ap.tiltDeg, 3)}° · Max. Spalt ${formatUm(ap.maxGapMm)}</div>`,
+        );
+      }
+      for (const aa of tel.assocAxes) {
+        const kind = aa.isInternal ? 'Pferchzylinder' : 'Hüllzylinder';
+        lines.push(
+          `<div><strong>◫ Bezug ${aa.label} (${aa.featId})</strong>: ${kind} + ideale Bezugsachse · Abweichung ${formatUm(aa.maxDeviationMm)}</div>`,
+        );
+      }
+      assocEl.innerHTML = `<div class="alert-box alert-info">${lines.join('')}</div>`;
+    } else {
+      assocEl.innerHTML = '';
+    }
+  }
+
   private renderDrfPanel(): void {
     const analysis = analyzeDrf(this.model, this.datums);
     this.el<HTMLElement>('drf-dof-badge').textContent = `${analysis.rank}/6 DOF`;
@@ -463,25 +525,7 @@ export class AppController {
       .join('');
 
     // ISO 5459 Associated Datum Summary
-    const tel = this.viewport.getTelemetry();
-    const assocEl = this.el<HTMLElement>('drf-assoc-summary');
-    if (this.deform.showAssocDatums && (tel.assocPlanes.length > 0 || tel.assocAxes.length > 0)) {
-      const lines: string[] = [];
-      for (const ap of tel.assocPlanes) {
-        lines.push(
-          `<div><strong>◫ Bezug ${ap.label} (${ap.featId})</strong>: Prüfplatte berührt ${ap.contactPoints.length} Hochpunkte · Kippung ${formatDinDecimal(ap.tiltDeg, 3)}° · Max. Spalt ${formatUm(ap.maxGapMm)}</div>`,
-        );
-      }
-      for (const aa of tel.assocAxes) {
-        const kind = aa.isInternal ? 'Pferchzylinder' : 'Hüllzylinder';
-        lines.push(
-          `<div><strong>◫ Bezug ${aa.label} (${aa.featId})</strong>: ${kind} + ideale Bezugsachse · Abweichung ${formatUm(aa.maxDeviationMm)}</div>`,
-        );
-      }
-      assocEl.innerHTML = `<div class="alert-box alert-info">${lines.join('')}</div>`;
-    } else {
-      assocEl.innerHTML = '';
-    }
+    this.renderAssocSummary();
 
     // DRF warnings + Datum form quality issues
     const warnEl = this.el<HTMLElement>('drf-warnings');
@@ -509,10 +553,22 @@ export class AppController {
   }
 
   private assignDatum(label: DatumLabel, featId: string | null): void {
-    // Prevent duplicate assignment of same feature to multiple datum letters
     if (featId) {
+      const feat = this.model.features.find((f) => f.id === featId);
+      if (!feat || !feat.selectable) {
+        this.showToast('Verrundungen / Freiformflächen können nach ISO 5459 nicht als Bezug dienen.');
+        return;
+      }
+      // Prevent duplicate assignment of same feature or parent/child cylinder+axis to multiple datum letters
       for (const other of ['A', 'B', 'C'] as DatumLabel[]) {
-        if (other !== label && this.datums[other] === featId) {
+        if (other === label) continue;
+        const oid = this.datums[other];
+        if (!oid) continue;
+        const ofeat = this.model.features.find((f) => f.id === oid);
+        if (
+          oid === featId
+          || (ofeat && (ofeat.parentId === featId || feat.parentId === oid))
+        ) {
           this.datums[other] = null;
         }
       }
@@ -1111,7 +1167,11 @@ export class AppController {
   }
 
   private setTheme(light: boolean): void {
-    document.documentElement.dataset.theme = light ? 'light' : 'dark';
+    const root = document.documentElement;
+    root.classList.add('theme-switching');
+    root.dataset.theme = light ? 'light' : 'dark';
+    void root.offsetWidth;
+    window.requestAnimationFrame(() => root.classList.remove('theme-switching'));
     this.el<HTMLButtonElement>('btn-theme').textContent = light ? '☾ Dunkel' : '☀ Hell';
     this.viewport.setTheme(light);
     if (this.sdtReport) {
@@ -1302,7 +1362,10 @@ export class AppController {
     });
 
     this.el<HTMLButtonElement>('btn-add-tol').addEventListener('click', () => {
-      if (!this.selectedId) return;
+      if (!this.selectedId) {
+        this.showToast('Bitte zuerst ein Geometrieelement im 3D-Modell oder Baum auswählen.');
+        return;
+      }
       const compat = getToleranceCompatibility(this.editorTolType, this.selectedId, this.model);
       if (!compat.allowed) {
         this.showToast(compat.reason);
@@ -1310,9 +1373,15 @@ export class AppController {
       }
       const drf = TOL_META[this.editorTolType].isForm ? [] : [...this.editorDrf];
       this.addTolInternal(this.selectedId, this.editorTolType, this.editorValueMm, drf);
-      this.showToast(
-        `${TOL_META[this.editorTolType].nameDe} (${formatDinDecimal(this.editorValueMm, 3)} mm) auf ${this.selectedId} hinzugefügt.`,
-      );
+      if (!TOL_META[this.editorTolType].isForm && drf.length === 0) {
+        this.showToast(
+          `Hinweis: ${TOL_META[this.editorTolType].nameDe} angelegt – bitte noch einen Bezug (A/B/C) zuweisen.`,
+        );
+      } else {
+        this.showToast(
+          `${TOL_META[this.editorTolType].nameDe} (${formatDinDecimal(this.editorValueMm, 3)} mm) auf ${this.selectedId} hinzugefügt.`,
+        );
+      }
       this.refreshAll(true);
     });
   }
@@ -1419,6 +1488,10 @@ export class AppController {
           rebuildGeometry: true,
         });
         this.updateTelemetryBadge();
+        if (now - this.lastAssocUiUpdate >= 120) {
+          this.lastAssocUiUpdate = now;
+          this.renderAssocSummary();
+        }
       }
     };
     this.animRafId = requestAnimationFrame(step);

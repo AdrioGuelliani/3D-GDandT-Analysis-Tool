@@ -5,6 +5,7 @@ import {
   classifyBrepFace,
   computeModelBounds,
   extractSubMesh,
+  mergeSplitCylindersAndFilterFillets,
 } from './featureClassifier';
 import { canonicalAxis, orthoBasis, vAdd, vCross, vDot, vScale, vSub, vUnit } from './vec3';
 
@@ -39,6 +40,7 @@ export async function loadStepBuffer(
 ): Promise<CadModel> {
   const isSingleFilePreview =
     typeof __SINGLEFILE_PREVIEW__ !== 'undefined' && __SINGLEFILE_PREVIEW__;
+  let wasmUnavailable = isSingleFilePreview;
 
   if (!isSingleFilePreview) {
     try {
@@ -53,6 +55,7 @@ export async function loadStepBuffer(
         return buildModelFromOcctResult(res, fileName);
       }
     } catch (err) {
+      wasmUnavailable = true;
       console.warn('OpenCascade-WASM nicht verfügbar – verwende STEP-ASCII-Fallback:', err);
     }
   }
@@ -63,9 +66,27 @@ export async function loadStepBuffer(
   if (asciiModel.features.length > 0) {
     return asciiModel;
   }
+  if (wasmUnavailable) {
+    throw new Error(
+      `STEP-Datei „${fileName}“ konnte im Einzeldatei-Fallback nicht gelesen werden. Für komplexe Freiform-STEP-Dateien bitte die GitHub-Pages-App oder lokale Vite-Version (mit OpenCascade-WASM) öffnen.`,
+    );
+  }
   throw new Error(
-    `STEP-Datei „${fileName}“ konnte nicht gelesen werden. Für komplexe Freiform-STEP-Dateien bitte die GitHub-Pages-App oder lokale Vite-Version (mit OpenCascade-WASM) öffnen.`,
+    `STEP-Datei „${fileName}“ enthält keine gültige oder lesbare 3D-Geometrie (ISO 10303-21).`,
   );
+}
+
+function formatFeatureNameWithId(id: string, feat: CadFeature): string {
+  const fmt1 = (v: number) => v.toFixed(1).replace('.', ',');
+  if (feat.type === 'freeform') {
+    return `${id} – Verrundung / Freiform`;
+  }
+  if (feat.type === 'cylinder' && feat.radius !== null && feat.length !== null) {
+    const kindLbl = feat.isInternal ? 'Bohrung' : 'Zylinder';
+    return `${id} – ${kindLbl} (⌀${fmt1(2 * feat.radius)}, L=${fmt1(feat.length)})`;
+  }
+  const dashIdx = feat.name.indexOf(' – ');
+  return dashIdx >= 0 ? `${id}${feat.name.slice(dashIdx)}` : `${id} – ${feat.name}`;
 }
 
 function buildModelFromOcctResult(
@@ -84,14 +105,25 @@ function buildModelFromOcctResult(
   let faceNum = 1;
   const partNames: string[] = [];
 
-  res.meshes.forEach((mesh, meshIdx) => {
+  // Count occurrences of raw mesh names so repeated assembly instances (e.g. 3× nut) stay distinct
+  const baseNames = res.meshes.map((mesh, meshIdx) => {
     const rawName = (mesh.name || '').trim();
-    const partName =
-      rawName && !rawName.startsWith('Open CASCADE')
-        ? rawName
-        : res.meshes.length > 1
-          ? `Bauteil ${meshIdx + 1}`
-          : fileName.replace(/\.(step|stp)$/i, '');
+    return rawName && !rawName.startsWith('Open CASCADE')
+      ? rawName
+      : res.meshes.length > 1
+        ? `Bauteil ${meshIdx + 1}`
+        : fileName.replace(/\.(step|stp)$/i, '');
+  });
+  const totalNameCounts = new Map<string, number>();
+  for (const bn of baseNames) totalNameCounts.set(bn, (totalNameCounts.get(bn) ?? 0) + 1);
+  const seenNameCounts = new Map<string, number>();
+
+  res.meshes.forEach((mesh, meshIdx) => {
+    const baseName = baseNames[meshIdx];
+    const totalForName = totalNameCounts.get(baseName) ?? 1;
+    const instIdx = (seenNameCounts.get(baseName) ?? 0) + 1;
+    seenNameCounts.set(baseName, instIdx);
+    const partName = totalForName > 1 ? `${baseName} #${instIdx}` : baseName;
     if (!partNames.includes(partName)) partNames.push(partName);
 
     const posArr = mesh.attributes.position.array;
@@ -103,12 +135,20 @@ function buildModelFromOcctResult(
         ? mesh.brep_faces
         : [{ first: 0, last: Math.max(0, totalTris - 1) }];
 
+    const solidRaw: CadFeature[] = [];
     for (const bf of faces) {
       if (bf.last < bf.first) continue;
-      const fid = `F${String(faceNum++).padStart(3, '0')}`;
       const subMesh = extractSubMesh(posArr, normArr, idxArr, bf.first, bf.last);
       if (subMesh.indices.length < 3) continue;
-      integral.push(classifyBrepFace(fid, partName, subMesh));
+      solidRaw.push(classifyBrepFace('TMP', partName, subMesh, { allowSubArcs: true }));
+    }
+
+    const solidUnified = mergeSplitCylindersAndFilterFillets(solidRaw);
+    for (const feat of solidUnified) {
+      const fid = `F${String(faceNum++).padStart(3, '0')}`;
+      feat.id = fid;
+      feat.name = formatFeatureNameWithId(fid, feat);
+      integral.push(feat);
     }
   });
 
