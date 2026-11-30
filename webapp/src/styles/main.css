@@ -1117,9 +1117,9 @@ select {
 /* Toast Notification */
 .toast {
   position: fixed;
-  bottom: 64px;
+  top: 56px;
   left: 50%;
-  transform: translateX(-50%) translateY(10px);
+  transform: translateX(-50%) translateY(-8px);
   padding: 7px 14px;
   border-radius: var(--radius-md);
   background: var(--bg-panel);

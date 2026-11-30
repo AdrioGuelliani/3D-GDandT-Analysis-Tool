@@ -14,7 +14,7 @@ import {
 } from '../cad/sampleModels';
 import { loadStepBuffer, parseStepAsciiFallback } from '../cad/stepLoader';
 import type { CadFeature, CadModel, FaceMeshData } from '../cad/types';
-import { vDot, vSub } from '../cad/vec3';
+import { vAdd, vDot, vNorm, vScale, vSub } from '../cad/vec3';
 import {
   computePartExplodeOffsets,
   detectAssemblyMates,
@@ -31,9 +31,11 @@ import {
   validateTolerance,
 } from '../gdt/dofValidator';
 import {
+  computeAllAssociatedDatums,
   computeAssociatedPlaneDatum,
   deformFaceMesh,
   evaluateDeformedAxisPoint,
+  resolveToleranceZoneFrame,
 } from '../gdt/kinematics';
 import { runSdtSimulation } from '../gdt/sdtSolver';
 import type { AssemblyMate, DatumMap, DeformState, ToleranceSpec } from '../gdt/types';
@@ -771,6 +773,281 @@ describe('STEP Mesh Subdivision, Sphere Deformation, Color Hierarchy & Project P
     expect(copy.id).not.toBe(restored.id);
     expect(copy.name).toBe('Mein Flansch-Projekt (Kopie)');
     expect(() => deserializeProjectFromJson('{"broken":true}')).toThrow(/Unbekanntes Dateiformat/);
+  });
+});
+
+describe('Coupled ISO 1101 / ISO 5459 Kinematics & 5 Reference Scenarios', () => {
+  const VIS = 85;
+  const FREE_STATE: DeformState = {
+    ...DEFAULT_DEFORM,
+    ampScale: VIS,
+    generalDevMm: 0.12,
+  };
+
+  it('Scenario 1: Untoleranced features deform freely with Allgemeinabweichung and tighten immediately when Flatness is applied', () => {
+    const model = createSimpleCylinderModel();
+    const fBot = model.features.find((f) => f.id === 'F003')!;
+    const fTop = model.features.find((f) => f.id === 'F002')!;
+    const fCyl = model.features.find((f) => f.id === 'F001')!;
+
+    // 0 tolerances -> ALL selectable faces deform visibly (isFreeDeform=true, util=0)
+    const botFree = deformFaceMesh(fBot, model, [], FREE_STATE, VIS);
+    const topFree = deformFaceMesh(fTop, model, [], FREE_STATE, VIS);
+    const cylFree = deformFaceMesh(fCyl, model, [], FREE_STATE, VIS);
+    expect(botFree.isFreeDeform).toBe(true);
+    expect(botFree.utilizationRatio).toBe(0);
+    expect(botFree.maxFormSpanMm).toBeGreaterThan(0.03);
+    expect(topFree.maxFormSpanMm).toBeGreaterThan(0.03);
+    expect(cylFree.maxRadialDispMm).toBeGreaterThan(0.01);
+
+    // Setting generalDevMm = 0 makes untoleranced faces strictly rigid
+    const botRigid = deformFaceMesh(fBot, model, [], { ...FREE_STATE, generalDevMm: 0 }, VIS);
+    expect(botRigid.maxNormalDispMm).toBe(0);
+
+    // Assigning ⏥ 0.015 ONLY to F003 immediately calms F003's form while F002 remains wild
+    const tols: ToleranceSpec[] = [
+      { id: 'T1', targetId: 'F003', type: 'flatness', valueMm: 0.015, datums: [], active: true },
+    ];
+    const botTol = deformFaceMesh(fBot, model, tols, FREE_STATE, VIS);
+    const topStillFree = deformFaceMesh(fTop, model, tols, FREE_STATE, VIS);
+    expect(botTol.isFreeDeform).toBe(false);
+    expect(botTol.maxFormSpanMm).toBeLessThanOrEqual(0.015 + 1e-6);
+    expect(botTol.maxFormSpanMm).toBeLessThan(botFree.maxFormSpanMm * 0.45);
+    expect(topStillFree.isFreeDeform).toBe(true);
+    expect(topStillFree.maxFormSpanMm).toBeGreaterThan(0.03);
+  });
+
+  it('Scenario 2: Parallelism zone ⫽ 0.020 A tilts 1:1 with moving Prüfplatte A and strictly contains deformed F002', () => {
+    const model = createSimpleCylinderModel();
+    const fTop = model.features.find((f) => f.id === 'F002')!;
+    const datums: DatumMap = { A: 'F003', B: null, C: null };
+
+    // First: Datum A WITHOUT flatness -> Prüfplatte A tilts dramatically!
+    const tolsNoFlatA: ToleranceSpec[] = [
+      { id: 'T1', targetId: 'F002', type: 'parallelism', valueMm: 0.02, datums: ['A'], active: true },
+    ];
+    const assocWild = computeAllAssociatedDatums(model, datums, tolsNoFlatA, FREE_STATE, VIS);
+    const apWild = assocWild.planesByLabel.A!;
+    expect(apWild).toBeDefined();
+    expect(apWild.tiltDeg).toBeGreaterThan(0.02);
+
+    const zfPar = resolveToleranceZoneFrame('parallelism', ['A'], fTop, model, assocWild);
+    expect(zfPar.coupledToDatum).toBe(true);
+    // Parallelism zone normal MUST match the live tilted Prüfplatte A normal to 1e-6!
+    expect(Math.abs(vDot(zfPar.axis, apWild.normal))).toBeCloseTo(1.0, 6);
+    // Confirm the zone ACTUALLY tilted away from frozen nominal Z=[0,0,1]
+    expect(Math.abs(vDot(zfPar.axis, fTop.axis))).toBeLessThan(0.999);
+
+    // Deformed F002 MUST stay 100% strictly inside the tilted parallel zone ±0.010 * VIS!
+    const defTop = deformFaceMesh(fTop, model, tolsNoFlatA, FREE_STATE, VIS, assocWild, datums);
+    const halfZoneVis = 0.5 * 0.02 * VIS;
+    let maxDistFromZoneMid = 0;
+    for (let i = 0; i < defTop.positions.length; i += 3) {
+      const pt: [number, number, number] = [
+        defTop.positions[i],
+        defTop.positions[i + 1],
+        defTop.positions[i + 2],
+      ];
+      const d = Math.abs(vDot(vSub(pt, zfPar.origin), zfPar.axis));
+      if (d > maxDistFromZoneMid) maxDistFromZoneMid = d;
+    }
+    expect(maxDistFromZoneMid).toBeLessThan(halfZoneVis);
+    expect(defTop.utilizationRatio).toBeGreaterThan(0.1);
+    expect(defTop.utilizationRatio).toBeLessThan(0.96);
+
+    // Second: Add ⏥ 0.010 on Datum A -> Prüfplatte A stabilizes dramatically, and ⫽ A stays parallel to stabilized A!
+    const tolsWithFlatA: ToleranceSpec[] = [
+      { id: 'T0', targetId: 'F003', type: 'flatness', valueMm: 0.01, datums: [], active: true },
+      ...tolsNoFlatA,
+    ];
+    const assocCalm = computeAllAssociatedDatums(model, datums, tolsWithFlatA, FREE_STATE, VIS);
+    const apCalm = assocCalm.planesByLabel.A!;
+    expect(apCalm.maxGapMm).toBeLessThan(apWild.maxGapMm * 0.45);
+    expect(apCalm.tiltDeg).toBeLessThan(apWild.tiltDeg * 0.45);
+    const zfCalm = resolveToleranceZoneFrame('parallelism', ['A'], fTop, model, assocCalm);
+    expect(Math.abs(vDot(zfCalm.axis, apCalm.normal))).toBeCloseTo(1.0, 6);
+  });
+
+  it('Scenario 3: Perpendicularity zone ⊥ ⌀0.025 A tilts strictly perpendicular to moving Prüfplatte A and contains centerline A001', () => {
+    const model = createSimpleCylinderModel();
+    const fAxis = model.features.find((f) => f.id === 'A001')!;
+    const datums: DatumMap = { A: 'F003', B: null, C: null };
+    const tols: ToleranceSpec[] = [
+      { id: 'T1', targetId: 'A001', type: 'perpendicularity', valueMm: 0.025, datums: ['A'], active: true },
+    ];
+
+    const assoc = computeAllAssociatedDatums(model, datums, tols, FREE_STATE, VIS);
+    const apA = assoc.planesByLabel.A!;
+    const zfPerp = resolveToleranceZoneFrame('perpendicularity', ['A'], fAxis, model, assoc);
+    expect(zfPerp.coupledToDatum).toBe(true);
+    // Axis zone direction MUST align 1:1 with Prüfplatte A normal (i.e. strictly perpendicular to plane A!)
+    expect(Math.abs(vDot(zfPerp.axis, apA.normal))).toBeCloseTo(1.0, 6);
+
+    const zRadVis = 0.5 * 0.025 * VIS;
+    for (let k = 0; k <= 16; k++) {
+      const s = fAxis.axialMin + (k / 16) * (fAxis.axialMax - fAxis.axialMin);
+      const pt = evaluateDeformedAxisPoint(fAxis, s, model, tols, FREE_STATE, VIS, assoc, datums).point;
+      const rel = vSub(pt, zfPerp.origin);
+      const along = vDot(rel, zfPerp.axis);
+      const perp = vSub(rel, vScale(zfPerp.axis, along));
+      expect(vNorm(perp)).toBeLessThan(zRadVis);
+    }
+  });
+
+  it('Scenario 4: Coaxiality zone ◎ ⌀0.030 B centers and aligns strictly on live shifted/tilted associated axis B', () => {
+    const model = createFlangeAssemblyModel();
+    const aB = model.features.find((f) => f.id === 'A002')!;
+    const aTarget = model.features.find((f) => f.id === 'A005')!;
+    const datums: DatumMap = { A: 'F001', B: 'A002', C: null };
+    const tols: ToleranceSpec[] = [
+      { id: 'T1', targetId: 'A005', type: 'coaxiality', valueMm: 0.03, datums: ['B'], active: true },
+    ];
+
+    const assoc = computeAllAssociatedDatums(model, datums, tols, FREE_STATE, VIS);
+    const apA = assoc.planesByLabel.A!;
+    const aaB = assoc.axesByLabel.B!;
+    expect(aaB).toBeDefined();
+    // ISO 5459 secondary axis B must be strictly perpendicular to primary plane A!
+    expect(Math.abs(vDot(aaB.axis, apA.normal))).toBeCloseTo(1.0, 6);
+    // Verify aaB.origin is the s=0 anchor so aaB.origin + aaB.axis*midS lands right at deformed B's axial midpoint
+    const midSB = 0.5 * (aB.axialMin + aB.axialMax);
+    const midPtB = vAdd(aaB.origin, vScale(aaB.axis, midSB));
+    expect(Math.abs(midPtB[2] - (aB.origin[2] + midSB))).toBeLessThan(2.0);
+
+    const zfCoax = resolveToleranceZoneFrame('coaxiality', ['B'], aTarget, model, assoc);
+    expect(zfCoax.coupledToDatum).toBe(true);
+    expect(Math.abs(vDot(zfCoax.axis, aaB.axis))).toBeCloseTo(1.0, 6);
+    // Coaxiality zone center MUST lie dead-center on associated axis B!
+    const relB = vSub(zfCoax.origin, aaB.origin);
+    const perpToB = vSub(relB, vScale(aaB.axis, vDot(relB, aaB.axis)));
+    expect(vNorm(perpToB)).toBeLessThan(1e-5);
+
+    // Deformed target axis A005 stays strictly within ⌀0.030 around moving axis B
+    const zRadVis = 0.5 * 0.03 * VIS;
+    for (let k = 0; k <= 12; k++) {
+      const s = aTarget.axialMin + (k / 12) * (aTarget.axialMax - aTarget.axialMin);
+      const pt = evaluateDeformedAxisPoint(aTarget, s, model, tols, FREE_STATE, VIS, assoc, datums).point;
+      const rel = vSub(pt, zfCoax.origin);
+      const perp = vSub(rel, vScale(zfCoax.axis, vDot(rel, zfCoax.axis)));
+      expect(vNorm(perp)).toBeLessThan(zRadVis);
+    }
+  });
+
+  it('Scenario 5: Hierarchical ISO 5459 3-2-1 DRF (A|B|C) produces 3/2/1 orthogonal contacts and drives moving Position zone ⌖ ⌀0.050 A|B|C', () => {
+    // Construct a clean rectangular block (80x60x20 mm) with 3 orthogonal datum planes + an off-center hole at (20, 12)
+    const makeQuadPlane = (
+      id: string,
+      origin: [number, number, number],
+      normal: [number, number, number],
+      e1: [number, number, number],
+      e2: [number, number, number],
+      hx: number,
+      hy: number,
+    ): CadFeature => {
+      const corners = [
+        vAdd(origin, vAdd(vScale(e1, -hx), vScale(e2, -hy))),
+        vAdd(origin, vAdd(vScale(e1, hx), vScale(e2, -hy))),
+        vAdd(origin, vAdd(vScale(e1, hx), vScale(e2, hy))),
+        vAdd(origin, vAdd(vScale(e1, -hx), vScale(e2, hy))),
+      ];
+      const xs = corners.map((c) => c[0]);
+      const ys = corners.map((c) => c[1]);
+      const zs = corners.map((c) => c[2]);
+      const f: CadFeature = {
+        id,
+        name: id,
+        partName: 'Platte',
+        type: 'plane',
+        derived: false,
+        selectable: true,
+        origin,
+        axis: normal,
+        radius: Math.hypot(hx, hy),
+        axialMin: 0,
+        axialMax: 0,
+        area: 4 * hx * hy,
+        isInternal: false,
+        bbox: [Math.min(...xs), Math.min(...ys), Math.min(...zs), Math.max(...xs), Math.max(...ys), Math.max(...zs)],
+        mesh: {
+          positions: new Float32Array([...corners[0], ...corners[1], ...corners[2], ...corners[3]]),
+          normals: new Float32Array([...normal, ...normal, ...normal, ...normal]),
+          indices: new Uint32Array([0, 1, 2, 0, 2, 3]),
+        },
+      };
+      subdivideFeatureMesh(f);
+      return f;
+    };
+
+    const pA = makeQuadPlane('F001', [0, 0, 0], [0, 0, -1], [1, 0, 0], [0, 1, 0], 40, 30);
+    const pB = makeQuadPlane('F002', [0, -30, 10], [0, -1, 0], [1, 0, 0], [0, 0, 1], 40, 10);
+    const pC = makeQuadPlane('F003', [-40, 0, 10], [-1, 0, 0], [0, 1, 0], [0, 0, 1], 30, 10);
+    const holeAxis: CadFeature = {
+      id: 'A001',
+      name: 'Bohrungsachse',
+      partName: 'Platte',
+      type: 'axis',
+      derived: true,
+      selectable: true,
+      origin: [20, 12, 0],
+      axis: [0, 0, 1],
+      radius: 4,
+      axialMin: 0,
+      axialMax: 20,
+      area: 0,
+      isInternal: true,
+    };
+
+    const model: CadModel = {
+      name: 'Platte 3-2-1',
+      source: 'builtin',
+      partNames: ['Platte'],
+      features: [pA, pB, pC, holeAxis],
+      bboxMin: [-40, -30, 0],
+      bboxMax: [40, 30, 20],
+      center: [0, 0, 10],
+      diag: 102,
+    };
+    const datums: DatumMap = { A: 'F001', B: 'F002', C: 'F003' };
+    const tols: ToleranceSpec[] = [
+      { id: 'T1', targetId: 'A001', type: 'position', valueMm: 0.05, datums: ['A', 'B', 'C'], active: true },
+    ];
+
+    const assoc = computeAllAssociatedDatums(model, datums, tols, FREE_STATE, VIS);
+    const apA = assoc.planesByLabel.A!;
+    const apB = assoc.planesByLabel.B!;
+    const apC = assoc.planesByLabel.C!;
+
+    // Exact ISO 5459 3-2-1 contact point hierarchy & mutual orthogonality!
+    expect(apA.contactPoints.length).toBe(3);
+    expect(apB.contactPoints.length).toBe(2);
+    expect(apC.contactPoints.length).toBe(1);
+    expect(Math.abs(vDot(apA.normal, apB.normal))).toBeLessThan(1e-6);
+    expect(Math.abs(vDot(apA.normal, apC.normal))).toBeLessThan(1e-6);
+    expect(Math.abs(vDot(apB.normal, apC.normal))).toBeLessThan(1e-6);
+
+    // Position zone ⌖ ⌀0.050 A|B|C must preserve exact nominal TED distances from moving planes A, B, C!
+    const zfPos = resolveToleranceZoneFrame('position', ['A', 'B', 'C'], holeAxis, model, assoc);
+    expect(zfPos.coupledToDatum).toBe(true);
+    expect(zfPos.usedDatums).toEqual(['A', 'B', 'C']);
+    expect(Math.abs(vDot(zfPos.axis, apA.normal))).toBeCloseTo(1.0, 6);
+
+    // Check TED distances from moving associated planes A (Z=10), B (Y=42 from Y=-30), C (X=60 from X=-40):
+    const distFromA = Math.abs(vDot(vSub(zfPos.origin, apA.origin), apA.normal));
+    const distFromB = Math.abs(vDot(vSub(zfPos.origin, apB.origin), apB.normal));
+    const distFromC = Math.abs(vDot(vSub(zfPos.origin, apC.origin), apC.normal));
+    expect(distFromA).toBeCloseTo(10, 4);
+    expect(distFromB).toBeCloseTo(42, 4);
+    expect(distFromC).toBeCloseTo(60, 4);
+
+    // Deformed hole axis stays strictly inside the moving ⌀0.050 cylinder!
+    const zRadVis = 0.5 * 0.05 * VIS;
+    for (let k = 0; k <= 12; k++) {
+      const s = (k / 12) * 20;
+      const pt = evaluateDeformedAxisPoint(holeAxis, s, model, tols, FREE_STATE, VIS, assoc, datums).point;
+      const rel = vSub(pt, zfPos.origin);
+      const perp = vSub(rel, vScale(zfPos.axis, vDot(rel, zfPos.axis)));
+      expect(vNorm(perp)).toBeLessThan(zRadVis);
+    }
   });
 });
 
