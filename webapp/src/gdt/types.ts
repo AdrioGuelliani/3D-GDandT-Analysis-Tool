@@ -153,3 +153,80 @@ export interface SdtReport {
   bins: SdtHistogramBin[];
   contributors: Array<{ id: string; label: string; symbol: string; wcMm: number; rssSharePct: number }>;
 }
+
+export type PartDisplayMode = 'solid' | 'ghost' | 'hidden';
+
+export interface AssemblyViewState {
+  partModes: Record<string, PartDisplayMode>;
+  colorByPart: boolean;
+  explodeFactor: number;
+  showMates: boolean;
+}
+
+export type MateType = 'planar' | 'coaxial' | 'distance';
+
+export interface AssemblyMate {
+  id: string;
+  type: MateType;
+  featAId: string;
+  featBId: string;
+  /** Diametral clearance (coaxial) or axial gap/gasket tolerance (planar/distance) in mm. */
+  clearanceMm: number;
+  active: boolean;
+  autoDetected?: boolean;
+  note?: string;
+}
+
+export type ClosingDirection = 'auto' | 'axial' | 'radial' | 'x' | 'y' | 'z';
+
+export interface AssemblyClosingSpec {
+  refFeatureId: string;
+  targetFeatureId: string;
+  direction: ClosingDirection;
+  functionalLimitMm: number;
+}
+
+export interface AssemblyChainContributor {
+  id: string;
+  partName: string;
+  kind: 'tolerance' | 'clearance' | 'tilt_abbe';
+  label: string;
+  symbol: string;
+  wcMm: number;
+  rssSharePct: number;
+  leverArmMm?: number;
+  note: string;
+}
+
+export interface AssemblyChainReport {
+  valid: boolean;
+  errorMessage?: string;
+  refFeatureId: string;
+  targetFeatureId: string;
+  refName: string;
+  targetName: string;
+  pathParts: string[];
+  usedMateIds: string[];
+  measureDir: Vec3;
+  measureLabel: string;
+  isRadial: boolean;
+  probeOrigin: Vec3;
+  probeDir: Vec3;
+  chainPoints: Vec3[];
+  worstCaseMm: number;
+  rssMm: number;
+  meanMm: number;
+  stdMm: number;
+  p997Mm: number;
+  maxSampleMm: number;
+  cp: number;
+  ppmReject: number;
+  samplesCount: number;
+  functionalLimitMm: number;
+  goldenRatio: number;
+  goldenOk: boolean;
+  bins: SdtHistogramBin[];
+  contributors: AssemblyChainContributor[];
+  warnings: string[];
+}
+

@@ -1112,6 +1112,339 @@ select {
   transform: translateX(-50%) translateY(0);
 }
 
+/* ==================== ASSEMBLY CONTROLS & TOLERANCE CHAIN ==================== */
+.assembly-bar {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  padding: 6px 7px;
+  border-radius: var(--radius-sm);
+  background: var(--bg-surface);
+  border: 1px solid var(--border-subtle);
+}
+
+.asm-row {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.asm-explode-lbl {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--text-secondary);
+}
+
+.asm-explode-lbl input[type='range'] {
+  flex: 1;
+  min-width: 60px;
+  accent-color: var(--accent);
+  cursor: pointer;
+}
+
+.asm-btn-row .btn {
+  flex: 1;
+}
+
+.tree-part-head {
+  gap: 4px;
+}
+
+.tree-part-head.is-hidden {
+  opacity: 0.55;
+}
+
+.tree-part-head.is-hidden .tree-part-title {
+  text-decoration: line-through;
+}
+
+.tree-part-head.is-ghost .tree-part-title {
+  color: var(--accent-cyan);
+}
+
+[data-theme='light'] .tree-part-head.is-ghost .tree-part-title {
+  color: var(--accent);
+}
+
+.tree-part-left {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+  flex: 1;
+}
+
+.part-color-dot {
+  width: 9px;
+  height: 9px;
+  border-radius: 3px;
+  border: 1px solid rgba(15, 23, 42, 0.35);
+  flex-shrink: 0;
+}
+
+.tree-part-title {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.part-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  flex-shrink: 0;
+}
+
+.part-act-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 20px;
+  height: 19px;
+  border: 1px solid transparent;
+  border-radius: 3px;
+  background: transparent;
+  color: var(--text-muted);
+  font-size: 11px;
+  cursor: pointer;
+  padding: 0;
+}
+
+.part-act-btn:hover {
+  background: var(--bg-surface-hover);
+  color: var(--text-primary);
+}
+
+.part-act-btn.active {
+  background: var(--accent-soft);
+  border-color: var(--accent);
+  color: var(--accent-cyan);
+}
+
+[data-theme='light'] .part-act-btn.active {
+  color: var(--accent);
+}
+
+.tree-item.part-hidden {
+  opacity: 0.42;
+}
+
+/* SDT Mode Tabs (Single Part DRF vs Assembly Chain) */
+.sdt-tabs {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 4px;
+  padding: 2px;
+  border-radius: var(--radius-sm);
+  background: var(--bg-input);
+  border: 1px solid var(--border-subtle);
+}
+
+.sdt-tab {
+  height: 24px;
+  padding: 0 6px;
+  border: 1px solid transparent;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--text-muted);
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.sdt-tab:hover {
+  color: var(--text-primary);
+}
+
+.sdt-tab.active {
+  background: var(--bg-surface);
+  border-color: var(--border-strong);
+  color: var(--text-primary);
+}
+
+/* Mating Contacts & Chain Path */
+.mate-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 4px;
+}
+
+.mate-head-btns {
+  display: inline-flex;
+  gap: 4px;
+}
+
+.mate-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.mate-row {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 5px 7px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-surface);
+}
+
+.mate-row.inactive {
+  opacity: 0.48;
+}
+
+.mate-row-top {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.mate-pill {
+  font-size: 10px;
+  font-weight: 700;
+  padding: 1px 5px;
+  border-radius: 3px;
+  flex-shrink: 0;
+}
+
+.mate-pill.planar {
+  background: rgba(245, 158, 11, 0.16);
+  color: #f59e0b;
+}
+
+.mate-pill.coaxial {
+  background: rgba(168, 85, 247, 0.16);
+  color: #c084fc;
+}
+
+[data-theme='light'] .mate-pill.coaxial {
+  color: #7e22ce;
+}
+
+.mate-pill.distance {
+  background: rgba(6, 182, 212, 0.16);
+  color: #06b6d4;
+}
+
+[data-theme='light'] .mate-pill.distance {
+  color: #0e7490;
+}
+
+.mate-pair-lbl {
+  flex: 1;
+  font-size: 11px;
+  font-weight: 600;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.mate-row-bot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  font-size: 10.5px;
+  color: var(--text-muted);
+}
+
+.mate-clear-inp {
+  width: 66px;
+  height: 22px;
+  padding: 0 5px;
+  border: 1px solid var(--border-subtle);
+  border-radius: 3px;
+  background: var(--bg-input);
+  color: var(--text-primary);
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+}
+
+.mate-add-form {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  padding: 7px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--accent);
+  background: var(--bg-surface);
+}
+
+.mate-add-grid {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 5px;
+}
+
+.chain-path-pills {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px;
+  font-size: 10.5px;
+}
+
+.chain-part-chip {
+  padding: 1px 6px;
+  border-radius: 4px;
+  background: var(--bg-surface);
+  border: 1px solid var(--border-subtle);
+  color: var(--text-primary);
+  font-weight: 600;
+  max-width: 120px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.sens-row {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 4px 6px;
+  border-radius: 4px;
+  background: var(--bg-surface);
+  border: 1px solid var(--border-subtle);
+}
+
+.sens-row-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  font-size: 11px;
+}
+
+.sens-bar-track {
+  height: 4px;
+  border-radius: 99px;
+  background: var(--bg-input);
+  overflow: hidden;
+}
+
+.sens-bar-fill {
+  height: 100%;
+  border-radius: 99px;
+  background: var(--accent);
+}
+
+.sens-bar-fill.clearance {
+  background: #a855f7;
+}
+
+.sens-bar-fill.tilt_abbe {
+  background: #f59e0b;
+}
+
 /* Compact topbar on 1280px–1440px laptops so all controls remain visible in a single row */
 @media (max-width: 1440px) {
   .topbar {

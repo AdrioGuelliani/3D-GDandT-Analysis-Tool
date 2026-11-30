@@ -54,6 +54,7 @@ export interface CadModel {
   name: string;
   source: 'builtin' | 'step-wasm' | 'step-ascii';
   partNames: string[];
+  partColors?: Record<string, number>;
   features: CadFeature[];
   bbox: BBox;
   center: Vec3;
