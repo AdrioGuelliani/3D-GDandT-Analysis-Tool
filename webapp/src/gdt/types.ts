@@ -101,6 +101,8 @@ export interface DeformState {
   showCenterlines: boolean;
   showFcfLabels: boolean;
   showProbe: boolean;
+  /** Visual size multiplier for ISO 5459 contact-point spheres (default 1.0). */
+  contactPointScale?: number;
 }
 
 export interface AssociatedPlaneDatum {

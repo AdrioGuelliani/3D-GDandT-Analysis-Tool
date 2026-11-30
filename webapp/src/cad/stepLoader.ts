@@ -6,6 +6,7 @@ import {
   computeModelBounds,
   extractSubMesh,
   mergeSplitCylindersAndFilterFillets,
+  subdivideFeatureMesh,
 } from './featureClassifier';
 import { canonicalAxis, orthoBasis, vAdd, vCross, vDot, vScale, vSub, vUnit } from './vec3';
 
@@ -165,6 +166,7 @@ function buildModelFromOcctResult(
       const fid = `F${String(faceNum++).padStart(3, '0')}`;
       feat.id = fid;
       feat.name = formatFeatureNameWithId(fid, feat);
+      subdivideFeatureMesh(feat);
       integral.push(feat);
     }
   });

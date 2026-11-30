@@ -12,35 +12,23 @@ import type {
   ToleranceSpec,
 } from './types';
 
-/** Curated, muted engineering CAD part palettes (distinct from orange selection, cyan hover, green datum, red axes). */
-export const ASSEMBLY_PALETTE_DARK = [
-  0x7ea6cc, // Steel Blue
-  0xc4b08e, // Warm Brass-Pewter
-  0x7eb598, // Sage Aluminum
-  0xa496c9, // Slate Lavender
-  0xc99679, // Copper Bronze
-  0x6fafb8, // Teal Steel
-  0xc08ca4, // Dusty Rose Alloy
-  0xa3b37a, // Olive Titanium
-  0x89b6d4, // Sky Alloy
-  0xc8b57e, // Sand Gold
-  0x94a3b8, // Cool Slate
-  0x8bc2b0, // Mint Chrome
-];
-
-export const ASSEMBLY_PALETTE_LIGHT = [
-  0x6692bd,
-  0xb39b73,
-  0x659e81,
-  0x8c7db8,
-  0xb88162,
-  0x579aa3,
-  0xad748e,
-  0x8c9e62,
-  0x6f9fc0,
-  0xb5a064,
-  0x7b8da3,
-  0x6fa896,
+/**
+ * Primary part colors for multi-part assemblies — intentionally excluding emerald green (#10b981,
+ * reserved exclusively for ISO 5459 datums) and selection orange (#f97316).
+ */
+export const ASSEMBLY_PRIMARY_COLORS = [
+  0x3b82f6, // Cobalt Blue
+  0xd97706, // Warm Amber / Gold
+  0x8b5cf6, // Amethyst Violet
+  0xe11d48, // Crimson Rose
+  0x0891b2, // Deep Cyan
+  0x6366f1, // Indigo
+  0xc026d3, // Magenta
+  0xca8a04, // Ochre Gold
+  0x0284c7, // Cerulean
+  0xb45309, // Bronze
+  0x7c3aed, // Royal Purple
+  0xbe123c, // Ruby
 ];
 
 export const UNIFORM_PART_COLOR_DARK = 0x9aa9bc;
@@ -54,6 +42,109 @@ export const ISO_FIT_PRESETS: Array<{ label: string; clearanceMm: number }> = [
   { label: 'Schraube (0,200)', clearanceMm: 0.2 },
 ];
 
+export interface PartColorShades {
+  /** Pure primary color used for tree swatches & badges. */
+  primary: number;
+  /** Muted metallic surface color for the 3D solid body. */
+  body: number;
+  /** Rich saturated shade for derived geometry (centerlines A001, A002, ...). */
+  derived: number;
+  /** Luminous lighter shade for 3D tolerance zones & DIN FCF leader/accent bars. */
+  zone: number;
+}
+
+function rgbToHsl(hex: number): [number, number, number] {
+  const r = ((hex >> 16) & 255) / 255;
+  const g = ((hex >> 8) & 255) / 255;
+  const b = (hex & 255) / 255;
+  const max = Math.max(r, g, b);
+  const min = Math.min(r, g, b);
+  const l = 0.5 * (max + min);
+  if (max === min) return [0, 0, l];
+  const d = max - min;
+  const s = l > 0.5 ? d / (2 - max - min) : d / (max + min);
+  let h = 0;
+  if (max === r) h = (g - b) / d + (g < b ? 6 : 0);
+  else if (max === g) h = (b - r) / d + 2;
+  else h = (r - g) / d + 4;
+  return [h / 6, s, l];
+}
+
+function hslToHex(h: number, s: number, l: number): number {
+  const hue = ((h % 1) + 1) % 1;
+  const sat = Math.max(0, Math.min(1, s));
+  const lig = Math.max(0, Math.min(1, l));
+  const hue2rgb = (p: number, q: number, t: number) => {
+    let tt = t;
+    if (tt < 0) tt += 1;
+    if (tt > 1) tt -= 1;
+    if (tt < 1 / 6) return p + (q - p) * 6 * tt;
+    if (tt < 1 / 2) return q;
+    if (tt < 2 / 3) return p + (q - p) * (2 / 3 - tt) * 6;
+    return p;
+  };
+  let r: number, g: number, b: number;
+  if (sat === 0) {
+    r = g = b = lig;
+  } else {
+    const q = lig < 0.5 ? lig * (1 + sat) : lig + sat - lig * sat;
+    const p = 2 * lig - q;
+    r = hue2rgb(p, q, hue + 1 / 3);
+    g = hue2rgb(p, q, hue);
+    b = hue2rgb(p, q, hue - 1 / 3);
+  }
+  return (Math.round(r * 255) << 16) | (Math.round(g * 255) << 8) | Math.round(b * 255);
+}
+
+/**
+ * Derive a 3-level graduated color hierarchy from a part's primary color:
+ * - body: calm engineering metallic tint on the CAD solid
+ * - derived: deep vivid shade on centerlines (A001, ...)
+ * - zone: luminous bright shade on 3D tolerance zones & DIN FCF frames
+ */
+export function derivePartColorShades(primaryHex: number, light: boolean): PartColorShades {
+  const [h, s, l] = rgbToHsl(primaryHex);
+  const body = hslToHex(
+    h,
+    Math.min(0.46, Math.max(0.24, s * 0.54)),
+    light ? Math.min(0.60, Math.max(0.46, l * 0.96)) : Math.min(0.62, Math.max(0.50, l * 1.06)),
+  );
+  const derived = hslToHex(
+    h,
+    Math.min(0.95, Math.max(0.76, s * 1.05)),
+    light ? 0.42 : 0.56,
+  );
+  const zone = hslToHex(
+    h,
+    Math.min(0.95, Math.max(0.72, s)),
+    light ? 0.48 : 0.68,
+  );
+  return { primary: primaryHex, body, derived, zone };
+}
+
+export function getPartColorHierarchy(
+  partIdx: number,
+  light: boolean,
+  stepColor?: number,
+): PartColorShades {
+  let useStep = typeof stepColor === 'number' && Number.isFinite(stepColor);
+  if (useStep) {
+    const [h, s] = rgbToHsl(stepColor!);
+    // Never let a green STEP color collide with ISO 5459 emerald datum green (#10b981),
+    // nor let neutral gray hide part distinction when 'Teilefarben' is enabled.
+    const isGreenish = s >= 0.18 && h >= 0.22 && h <= 0.48;
+    const isNearSelectionOrange = s >= 0.45 && h >= 0.04 && h <= 0.095;
+    const isGray = s < 0.14;
+    if (isGreenish || isNearSelectionOrange || isGray) {
+      useStep = false;
+    }
+  }
+  const primary = useStep
+    ? stepColor!
+    : ASSEMBLY_PRIMARY_COLORS[Math.abs(partIdx) % ASSEMBLY_PRIMARY_COLORS.length];
+  return derivePartColorShades(primary, light);
+}
+
 export function getPartColorNum(
   partIdx: number,
   light: boolean,
@@ -63,11 +154,7 @@ export function getPartColorNum(
   if (!colorByPart) {
     return light ? UNIFORM_PART_COLOR_LIGHT : UNIFORM_PART_COLOR_DARK;
   }
-  if (typeof stepColor === 'number' && Number.isFinite(stepColor)) {
-    return stepColor;
-  }
-  const pal = light ? ASSEMBLY_PALETTE_LIGHT : ASSEMBLY_PALETTE_DARK;
-  return pal[Math.abs(partIdx) % pal.length];
+  return getPartColorHierarchy(partIdx, light, stepColor).body;
 }
 
 export function hexNumToCss(hex: number): string {

@@ -699,6 +699,194 @@ export function mergeSplitCylindersAndFilterFillets(solidFeatures: CadFeature[])
   return merged;
 }
 
+/**
+ * Conformal 0/1/2/3-edge (Red-Green) triangle subdivision for coarse B-Rep faces imported from STEP.
+ * OpenCascade tessellates flat planes with only boundary vertices (often 4 corners) and straight
+ * cylinders with only 2 axial rings — without interior vertices / axial rings, 3D flatness waves
+ * and cylinder axis bowing cannot deform smoothly. Edge splits depend solely on edge length so
+ * adjacent triangles always agree (100% crack-free), and midpoints are projected back onto the
+ * analytical plane / cylinder / cone / sphere surface.
+ */
+export function subdivideFeatureMesh(feat: CadFeature): void {
+  if (feat.derived || !feat.selectable || !feat.mesh) return;
+  if (
+    feat.type !== 'plane'
+    && feat.type !== 'cylinder'
+    && feat.type !== 'cone'
+    && feat.type !== 'sphere'
+  ) {
+    return;
+  }
+
+  const dx = feat.bbox[3] - feat.bbox[0];
+  const dy = feat.bbox[4] - feat.bbox[1];
+  const dz = feat.bbox[5] - feat.bbox[2];
+  const faceSpan = Math.max(dx, dy, dz, 1);
+
+  let maxEdge: number;
+  let maxTrisCap: number;
+  if (feat.type === 'plane') {
+    maxEdge = Math.max(1.2, faceSpan / 6.5);
+    maxTrisCap = 360;
+  } else if (feat.type === 'cylinder' || feat.type === 'cone') {
+    const axLen = Math.max(feat.length ?? faceSpan, 1);
+    maxEdge = Math.max(1.2, axLen / 7.5);
+    maxTrisCap = 520;
+  } else {
+    maxEdge = Math.max(1.2, (feat.radius ?? 5) * 0.48);
+    maxTrisCap = 420;
+  }
+  const maxEdge2 = maxEdge * maxEdge;
+
+  const pos: number[] = Array.from(feat.mesh.positions);
+  const nrm: number[] = Array.from(feat.mesh.normals);
+  let idx: number[] = Array.from(feat.mesh.indices);
+  if (idx.length < 3 || idx.length / 3 >= maxTrisCap) return;
+
+  const projectMidpoint = (i0: number, i1: number): [Vec3, Vec3] => {
+    const p0: Vec3 = [pos[i0 * 3], pos[i0 * 3 + 1], pos[i0 * 3 + 2]];
+    const p1: Vec3 = [pos[i1 * 3], pos[i1 * 3 + 1], pos[i1 * 3 + 2]];
+    let m: Vec3 = [0.5 * (p0[0] + p1[0]), 0.5 * (p0[1] + p1[1]), 0.5 * (p0[2] + p1[2])];
+    let nm: Vec3 = vUnit([
+      nrm[i0 * 3] + nrm[i1 * 3],
+      nrm[i0 * 3 + 1] + nrm[i1 * 3 + 1],
+      nrm[i0 * 3 + 2] + nrm[i1 * 3 + 2],
+    ]);
+
+    if (feat.type === 'plane') {
+      // Exact coplanar projection onto plane
+      const d = vDot(vSub(m, feat.origin), feat.axis);
+      m = vSub(m, vScale(feat.axis, d));
+      nm = [...feat.axis];
+    } else if (feat.type === 'cylinder' && feat.radius && feat.radius > 1e-4) {
+      const rel = vSub(m, feat.origin);
+      const s = vDot(rel, feat.axis);
+      const axPt = vAdd(feat.origin, vScale(feat.axis, s));
+      const radVec = vSub(m, axPt);
+      const rLen = vNorm(radVec);
+      if (rLen > 1e-5) {
+        const ru = vScale(radVec, 1 / rLen);
+        m = vAdd(axPt, vScale(ru, feat.radius));
+        nm = feat.isInternal ? [-ru[0], -ru[1], -ru[2]] : ru;
+      }
+    } else if (feat.type === 'cone') {
+      const rel0 = vSub(p0, feat.origin);
+      const rel1 = vSub(p1, feat.origin);
+      const s0 = vDot(rel0, feat.axis);
+      const s1 = vDot(rel1, feat.axis);
+      const r0 = vNorm(vSub(rel0, vScale(feat.axis, s0)));
+      const r1 = vNorm(vSub(rel1, vScale(feat.axis, s1)));
+      const rTarget = 0.5 * (r0 + r1);
+      const sM = 0.5 * (s0 + s1);
+      const axPt = vAdd(feat.origin, vScale(feat.axis, sM));
+      const radVec = vSub(m, axPt);
+      const rLen = vNorm(radVec);
+      if (rLen > 1e-5 && rTarget > 1e-5) {
+        m = vAdd(axPt, vScale(radVec, rTarget / rLen));
+      }
+    } else if (feat.type === 'sphere' && feat.radius && feat.radius > 1e-4) {
+      const rel = vSub(m, feat.origin);
+      const rLen = vNorm(rel);
+      if (rLen > 1e-5) {
+        const ru = vScale(rel, 1 / rLen);
+        m = vAdd(feat.origin, vScale(ru, feat.radius));
+        nm = feat.isInternal ? [-ru[0], -ru[1], -ru[2]] : ru;
+      }
+    }
+    return [m, nm];
+  };
+
+  const dist2 = (a: number, b: number): number => {
+    const ex = pos[a * 3] - pos[b * 3];
+    const ey = pos[a * 3 + 1] - pos[b * 3 + 1];
+    const ez = pos[a * 3 + 2] - pos[b * 3 + 2];
+    return ex * ex + ey * ey + ez * ez;
+  };
+
+  for (let pass = 0; pass < 4; pass++) {
+    const triCount = idx.length / 3;
+    if (triCount >= maxTrisCap) break;
+
+    const edgeMid = new Map<string, number>();
+    const getOrSplitEdge = (u: number, v: number): number => {
+      if (dist2(u, v) <= maxEdge2) return -1;
+      const lo = u < v ? u : v;
+      const hi = u < v ? v : u;
+      const key = `${lo}_${hi}`;
+      const existing = edgeMid.get(key);
+      if (existing !== undefined) return existing;
+      const [m, nm] = projectMidpoint(lo, hi);
+      const newIdx = pos.length / 3;
+      pos.push(m[0], m[1], m[2]);
+      nrm.push(nm[0], nm[1], nm[2]);
+      edgeMid.set(key, newIdx);
+      return newIdx;
+    };
+
+    const nextIdx: number[] = [];
+    let anySplit = false;
+
+    for (let t = 0; t < idx.length; t += 3) {
+      const a = idx[t];
+      const b = idx[t + 1];
+      const c = idx[t + 2];
+      const mab = getOrSplitEdge(a, b);
+      const mbc = getOrSplitEdge(b, c);
+      const mca = getOrSplitEdge(c, a);
+      const mask = (mab >= 0 ? 1 : 0) | (mbc >= 0 ? 2 : 0) | (mca >= 0 ? 4 : 0);
+
+      if (mask === 0) {
+        nextIdx.push(a, b, c);
+        continue;
+      }
+      anySplit = true;
+
+      if (mask === 7) {
+        nextIdx.push(a, mab, mca, mab, b, mbc, mca, mbc, c, mab, mbc, mca);
+      } else if (mask === 1) {
+        nextIdx.push(a, mab, c, mab, b, c);
+      } else if (mask === 2) {
+        nextIdx.push(a, b, mbc, a, mbc, c);
+      } else if (mask === 4) {
+        nextIdx.push(a, b, mca, mca, b, c);
+      } else if (mask === 3) {
+        // Split AB (mab) and BC (mbc); unsplit CA
+        nextIdx.push(mab, b, mbc);
+        if (dist2(a, mbc) <= dist2(mab, c)) {
+          nextIdx.push(a, mab, mbc, a, mbc, c);
+        } else {
+          nextIdx.push(a, mab, c, mab, mbc, c);
+        }
+      } else if (mask === 6) {
+        // Split BC (mbc) and CA (mca); unsplit AB
+        nextIdx.push(mbc, c, mca);
+        if (dist2(b, mca) <= dist2(a, mbc)) {
+          nextIdx.push(a, b, mca, b, mbc, mca);
+        } else {
+          nextIdx.push(a, b, mbc, a, mbc, mca);
+        }
+      } else {
+        // mask === 5: Split CA (mca) and AB (mab); unsplit BC
+        nextIdx.push(mca, a, mab);
+        if (dist2(c, mab) <= dist2(b, mca)) {
+          nextIdx.push(mab, b, c, mca, mab, c);
+        } else {
+          nextIdx.push(mab, b, mca, mca, b, c);
+        }
+      }
+    }
+
+    idx = nextIdx;
+    if (!anySplit) break;
+  }
+
+  feat.mesh = {
+    positions: new Float32Array(pos),
+    normals: new Float32Array(nrm),
+    indices: new Uint32Array(idx),
+  };
+}
+
 /** Generate ISO 17450 derived centerlines (A001, A002, ...) for all classified cylinders. */
 export function buildDerivedAxes(integralFeatures: CadFeature[]): CadFeature[] {
   const axes: CadFeature[] = [];

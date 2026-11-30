@@ -3,7 +3,7 @@ import { loadStepBuffer } from '../cad/stepLoader';
 import type { CadFeature, CadModel } from '../cad/types';
 import {
   detectAssemblyMates,
-  getPartColorNum,
+  getPartColorHierarchy,
   hexNumToCss,
   ISO_FIT_PRESETS,
   pickDefaultAssemblyClosing,
@@ -44,6 +44,16 @@ import type {
   ToleranceType,
 } from '../gdt/types';
 import {
+  cloneProjectRecord,
+  createProjectId,
+  deleteProject,
+  deserializeProjectFromJson,
+  listProjects,
+  type SavedProject,
+  saveProject,
+  serializeProjectToJson,
+} from '../storage/projectStore';
+import {
   type CameraPreset,
   type ContextMenuEvent,
   type HitCandidate,
@@ -68,6 +78,12 @@ export class AppController {
   private envelopeTargetOverride: string | null = null;
   private functionalLimitMm = 0.1;
   private sdtReport: SdtReport | null = null;
+
+  // Saved projects (IndexedDB) state
+  private savedProjects: SavedProject[] = [];
+  private activeProjectId: string | null = null;
+  private activeBuiltinKey: string | null = 'zylinder';
+  private autoSaveTimer: number | null = null;
 
   // Assembly view & multi-part tolerance chain state
   private assemblyView: AssemblyViewState = {
@@ -100,7 +116,9 @@ export class AppController {
     showCenterlines: true,
     showFcfLabels: true,
     showProbe: false,
+    contactPointScale: 1.0,
   };
+  private phaseDir: 1 | -1 = 1;
 
   // Dragging state (panels vs datum badges)
   private draggedPanelId: string | null = null;
@@ -131,6 +149,8 @@ export class AppController {
     this.populateModelSelect();
     this.bindToolbar();
     this.bindAssemblyControls();
+    this.bindProjectManager();
+    this.bindDockResizers();
     this.bindPlaybackBar();
     this.bindEditor();
     this.bindDockablePanels();
@@ -148,6 +168,7 @@ export class AppController {
     this.model = BUILTIN_MODELS[0].create();
     this.applyModel(this.model, 'zylinder');
     this.startAnimLoop();
+    void this.hydrateSavedProjects();
   }
 
   private el<T extends HTMLElement>(id: string): T {
@@ -161,21 +182,73 @@ export class AppController {
     t.textContent = msg;
     t.classList.add('visible');
     if (this.toastTimer !== null) window.clearTimeout(this.toastTimer);
-    this.toastTimer = window.setTimeout(() => t.classList.remove('visible'), 2800);
+    this.toastTimer = window.setTimeout(() => t.classList.remove('visible'), 3200);
   }
 
-  private populateModelSelect(customFileName?: string): void {
+  private async hydrateSavedProjects(): Promise<void> {
+    this.savedProjects = await listProjects();
+    this.populateModelSelect();
+  }
+
+  private populateModelSelect(tempCustomName?: string): void {
     const sel = this.el<HTMLSelectElement>('model-select');
-    const customOpt = customFileName
-      ? `<option value="__custom__">📄 ${escapeHtml(customFileName)}</option>`
-      : '';
-    sel.innerHTML =
-      customOpt
-      + BUILTIN_MODELS.map((m) => `<option value="${m.id}">${escapeHtml(m.label)}</option>`).join('');
+    const parts: string[] = [];
+    if (tempCustomName) {
+      parts.push(`<option value="__custom__">📄 ${escapeHtml(tempCustomName)}</option>`);
+    }
+    if (this.savedProjects.length > 0) {
+      parts.push(
+        `<optgroup label="💾 Gespeicherte Projekte">`
+        + this.savedProjects
+          .map((p) => `<option value="proj:${escapeHtml(p.id)}">📄 ${escapeHtml(p.name)}</option>`)
+          .join('')
+        + `</optgroup>`,
+      );
+    }
+    parts.push(
+      `<optgroup label="📐 Referenzmodelle">`
+      + BUILTIN_MODELS.map((m) => `<option value="${m.id}">${escapeHtml(m.label)}</option>`).join('')
+      + `</optgroup>`,
+    );
+    sel.innerHTML = parts.join('');
+
+    if (tempCustomName) {
+      sel.value = '__custom__';
+    } else if (this.activeProjectId) {
+      sel.value = `proj:${this.activeProjectId}`;
+    } else if (this.activeBuiltinKey) {
+      sel.value = this.activeBuiltinKey;
+    }
+  }
+
+  private syncDeformSlidersUi(): void {
+    const slAmp = document.getElementById('sl-amp') as HTMLInputElement | null;
+    const valAmp = document.getElementById('val-amp');
+    if (slAmp) slAmp.value = String(Math.round(this.deform.ampScale));
+    if (valAmp) valAmp.textContent = `${Math.round(this.deform.ampScale)}×`;
+
+    const slStr = document.getElementById('sl-strength') as HTMLInputElement | null;
+    const valStr = document.getElementById('val-strength');
+    if (slStr) slStr.value = this.deform.strength.toFixed(2);
+    if (valStr) valStr.textContent = `${Math.round(this.deform.strength * 100)}%`;
+
+    const slContact = document.getElementById('sl-contact-size') as HTMLInputElement | null;
+    const valContact = document.getElementById('val-contact-size');
+    const cScale = this.deform.contactPointScale ?? 1.0;
+    if (slContact) slContact.value = cScale.toFixed(1);
+    if (valContact) valContact.textContent = `${formatDinDecimal(cScale, 1)}×`;
+  }
+
+  private recommendAmpScale(diag: number): number {
+    // Keep a 0.02 mm tolerance clearly visible (~2-3% of viewport) regardless of whether part is 40mm or 500mm!
+    const raw = Math.round((Math.max(40, diag) * 1.65) / 5) * 5;
+    return Math.max(85, Math.min(600, raw));
   }
 
   private applyModel(model: CadModel, presetKey?: string): void {
     this.model = model;
+    this.activeProjectId = null;
+    this.activeBuiltinKey = presetKey ?? null;
     this.datums = { A: null, B: null, C: null };
     this.tolerances = [];
     this.nextTolId = 1;
@@ -184,6 +257,10 @@ export class AppController {
     this.showAddMateForm = false;
     const filterInp = document.getElementById('tree-filter') as HTMLInputElement | null;
     if (filterInp) filterInp.value = '';
+
+    // Adapt visual amplification scale to part size so deformation is immediately visible on large STEP parts too
+    this.deform.ampScale = presetKey ? 85 : this.recommendAmpScale(model.diag);
+    this.syncDeformSlidersUi();
 
     // Reset assembly display & explosion state
     const isAssembly = model.partNames.length > 1;
@@ -223,16 +300,9 @@ export class AppController {
       this.addTolInternal('A005', 'coaxiality', 0.03, ['B']);
       this.selectedId = 'A005';
     } else {
-      // Uploaded STEP file: smartly pick largest plane as initial Datum A
-      const planes = model.features
-        .filter((f) => f.selectable && f.type === 'plane')
-        .sort((a, b) => b.area - a.area);
+      // Custom imported STEP file: NEVER auto-assign datums or tolerances — user stays in full control!
       const firstSel = model.features.find((f) => f.selectable) ?? null;
-      if (planes.length > 0) {
-        this.datums.A = planes[0].id;
-        this.addTolInternal(planes[0].id, 'flatness', 0.02, []);
-      }
-      this.selectedId = (planes[1] ?? firstSel)?.id ?? null;
+      this.selectedId = firstSel?.id ?? null;
     }
 
     // Auto-detect mating contacts & default closing chain on multi-part assemblies
@@ -266,6 +336,105 @@ export class AppController {
     this.syncEditorToSelection();
     this.refreshAll(true);
     this.handleViewportHover(null);
+  }
+
+  private applySavedProject(proj: SavedProject): void {
+    this.model = proj.model;
+    this.activeProjectId = proj.id;
+    this.activeBuiltinKey = null;
+    this.datums = { ...proj.datums };
+    this.tolerances = proj.tolerances.map((t) => ({ ...t, datums: [...t.datums] }));
+    const maxTid = this.tolerances.reduce((acc, t) => {
+      const m = /^T(\d+)$/.exec(t.id);
+      return m ? Math.max(acc, Number(m[1])) : acc;
+    }, 0);
+    this.nextTolId = maxTid + 1;
+    this.envelopeTargetOverride = null;
+    this.treeFilterQuery = '';
+    this.showAddMateForm = false;
+    const filterInp = document.getElementById('tree-filter') as HTMLInputElement | null;
+    if (filterInp) filterInp.value = '';
+
+    this.functionalLimitMm = proj.functionalLimitMm || 0.1;
+    this.assemblyView = {
+      partModes: { ...(proj.assemblyView?.partModes ?? {}) },
+      colorByPart: proj.assemblyView?.colorByPart ?? true,
+      explodeFactor: proj.assemblyView?.explodeFactor ?? 0,
+      showMates: proj.assemblyView?.showMates ?? true,
+    };
+    this.assemblyMates = (proj.assemblyMates ?? []).map((m) => ({ ...m }));
+    const maxMid = this.assemblyMates.reduce((acc, m) => {
+      const rx = /^M(\d+)$/.exec(m.id);
+      return rx ? Math.max(acc, Number(rx[1])) : acc;
+    }, 0);
+    this.nextMateId = maxMid + 1;
+    this.assemblyClosing = proj.assemblyClosing ? { ...proj.assemblyClosing } : null;
+
+    const isAssembly = this.model.partNames.length > 1;
+    this.sdtTab = isAssembly ? 'chain' : 'single';
+    if (typeof proj.deform?.ampScale === 'number') {
+      this.deform.ampScale = proj.deform.ampScale;
+    } else {
+      this.deform.ampScale = this.recommendAmpScale(this.model.diag);
+    }
+    if (typeof proj.deform?.contactPointScale === 'number') {
+      this.deform.contactPointScale = proj.deform.contactPointScale;
+    }
+    this.deform.playing = false;
+    this.syncDeformSlidersUi();
+    this.syncAssemblyToolbarUi();
+
+    const firstSel = this.model.features.find((f) => f.selectable) ?? null;
+    this.selectedId = firstSel?.id ?? null;
+
+    this.populateModelSelect();
+    this.viewport.setModel(this.model);
+    this.syncEditorToSelection();
+    this.refreshAll(true, false);
+    this.handleViewportHover(null);
+  }
+
+  private buildProjectSnapshot(id: string, name: string, createdAt?: number): SavedProject {
+    const now = Date.now();
+    return {
+      id,
+      name,
+      sourceFileName: this.model.name,
+      createdAt: createdAt ?? now,
+      updatedAt: now,
+      model: { ...this.model, name },
+      datums: { ...this.datums },
+      tolerances: this.tolerances.map((t) => ({ ...t, datums: [...t.datums] })),
+      assemblyMates: this.assemblyMates.map((m) => ({ ...m })),
+      assemblyClosing: this.assemblyClosing ? { ...this.assemblyClosing } : null,
+      assemblyView: {
+        ...this.assemblyView,
+        partModes: { ...this.assemblyView.partModes },
+      },
+      functionalLimitMm: this.functionalLimitMm,
+      deform: {
+        ampScale: this.deform.ampScale,
+        strength: this.deform.strength,
+        contactPointScale: this.deform.contactPointScale ?? 1.0,
+      },
+    };
+  }
+
+  private scheduleAutoSave(): void {
+    if (!this.activeProjectId) return;
+    if (this.autoSaveTimer !== null) window.clearTimeout(this.autoSaveTimer);
+    const targetId = this.activeProjectId;
+    this.autoSaveTimer = window.setTimeout(() => {
+      this.autoSaveTimer = null;
+      if (this.activeProjectId !== targetId) return;
+      const existing = this.savedProjects.find((p) => p.id === targetId);
+      if (!existing) return;
+      const snap = this.buildProjectSnapshot(targetId, existing.name, existing.createdAt);
+      void saveProject(snap).then(() => {
+        const idx = this.savedProjects.findIndex((p) => p.id === targetId);
+        if (idx >= 0) this.savedProjects[idx] = snap;
+      });
+    }, 350);
   }
 
   private syncAssemblyToolbarUi(): void {
@@ -372,7 +541,7 @@ export class AppController {
     }
   }
 
-  private refreshAll(rebuildGeometry: boolean): void {
+  private refreshAll(rebuildGeometry: boolean, allowAutoSave = true): void {
     this.sdtReport = runSdtSimulation(
       this.model,
       this.datums,
@@ -414,13 +583,17 @@ export class AppController {
     this.renderEnvelopePanel();
     this.renderSdtPanel();
     this.updateTelemetryBadge();
+    if (allowAutoSave) this.scheduleAutoSave();
   }
 
   private updateTelemetryBadge(): void {
     const tel = this.viewport.getTelemetry();
     const badge = this.el<HTMLElement>('pb-util');
+    const hasActiveTol = this.tolerances.some((t) => t.active);
     if (!this.deform.enabled) {
       badge.textContent = 'Nominal (0%)';
+    } else if (!hasActiveTol) {
+      badge.textContent = 'Keine Toleranz';
     } else {
       const pct = Math.min(99, tel.maxUtilPct);
       badge.textContent = pct > 0 ? `Max ${pct}% · In Zone ✓` : 'In Zone ✓';
@@ -435,6 +608,7 @@ export class AppController {
     const q = this.treeFilterQuery;
     const isAssembly = this.model.partNames.length > 1;
     const isLight = document.documentElement.dataset.theme === 'light';
+    const useHierarchy = isAssembly && this.assemblyView.colorByPart;
 
     const byPart = new Map<string, CadFeature[]>();
     for (const f of this.model.features) {
@@ -490,9 +664,11 @@ export class AppController {
 
       const mode: PartDisplayMode = this.assemblyView.partModes[partName] ?? 'solid';
       const partIdx = Math.max(0, this.model.partNames.indexOf(partName));
-      const swatchCss = isAssembly && this.assemblyView.colorByPart
-        ? hexNumToCss(getPartColorNum(partIdx, isLight, true, this.model.partColors?.[partName]))
+      const shades = useHierarchy
+        ? getPartColorHierarchy(partIdx, isLight, this.model.partColors?.[partName])
         : null;
+      const swatchCss = shades ? hexNumToCss(shades.primary) : null;
+      const derivedCss = shades ? hexNumToCss(shades.derived) : null;
       const isIso = isolatedPart === partName;
       const headCls = [
         'tree-part-head',
@@ -533,9 +709,11 @@ export class AppController {
         ]
           .filter(Boolean)
           .join(' ');
+        const dotColor = f.derived && derivedCss ? derivedCss : typeColors[f.type];
+        const borderStyle = f.derived && derivedCss ? ` style="border-left-color:${derivedCss}"` : '';
 
-        html += `<button type="button" class="${cls}" data-feat-id="${f.id}" ${f.selectable ? '' : 'disabled'}>`
-          + `<span class="tree-type-dot" style="background:${typeColors[f.type]}"></span>`
+        html += `<button type="button" class="${cls}"${borderStyle} data-feat-id="${f.id}" ${f.selectable ? '' : 'disabled'}>`
+          + `<span class="tree-type-dot" style="background:${dotColor}"></span>`
           + `<span class="tree-name" title="${escapeHtml(f.name)}">${escapeHtml(f.name)}</span>`
           + `<span class="tree-tags">`
           + datumLbls.map((l) => svgDatumBadge(l, true)).join('')
@@ -1616,9 +1794,27 @@ export class AppController {
       fileInp.value = '';
     });
 
+    const projInp = document.getElementById('project-file-input') as HTMLInputElement | null;
+    projInp?.addEventListener('change', async () => {
+      const file = projInp.files?.[0];
+      if (!file) return;
+      await this.loadProjectFile(file);
+      projInp.value = '';
+    });
+
     const modelSel = this.el<HTMLSelectElement>('model-select');
     modelSel.addEventListener('change', () => {
-      const entry = BUILTIN_MODELS.find((m) => m.id === modelSel.value);
+      const val = modelSel.value;
+      if (val.startsWith('proj:')) {
+        const pid = val.slice(5);
+        const proj = this.savedProjects.find((p) => p.id === pid);
+        if (proj) {
+          this.applySavedProject(proj);
+          this.showToast(`Projekt „${proj.name}“ geladen.`);
+        }
+        return;
+      }
+      const entry = BUILTIN_MODELS.find((m) => m.id === val);
       if (entry) {
         this.applyModel(entry.create(), entry.id);
         this.showToast(`Modell „${entry.label}“ geladen.`);
@@ -1665,6 +1861,290 @@ export class AppController {
     });
   }
 
+  private bindDockResizers(): void {
+    const wb = document.getElementById('workbench');
+    const leftRes = document.getElementById('resizer-left');
+    const rightRes = document.getElementById('resizer-right');
+    if (!wb) return;
+
+    const LEFT_KEY = 'gdt3d_dock_left_w';
+    const RIGHT_KEY = 'gdt3d_dock_right_w';
+    try {
+      const savedL = localStorage.getItem(LEFT_KEY);
+      const savedR = localStorage.getItem(RIGHT_KEY);
+      if (savedL) wb.style.setProperty('--dock-left-w', `${savedL}px`);
+      if (savedR) wb.style.setProperty('--dock-right-w', `${savedR}px`);
+    } catch {
+      /* ignore storage restrictions */
+    }
+
+    const setup = (el: HTMLElement | null, side: 'left' | 'right', storageKey: string) => {
+      if (!el) return;
+      const cssVar = side === 'left' ? '--dock-left-w' : '--dock-right-w';
+      let dragging = false;
+
+      el.addEventListener('dblclick', () => {
+        wb.style.removeProperty(cssVar);
+        try { localStorage.removeItem(storageKey); } catch { /* ignore */ }
+      });
+
+      el.addEventListener('pointerdown', (e) => {
+        if (e.button !== 0) return;
+        e.preventDefault();
+        dragging = true;
+        el.classList.add('dragging');
+        el.setPointerCapture(e.pointerId);
+      });
+
+      el.addEventListener('pointermove', (e) => {
+        if (!dragging) return;
+        const rect = wb.getBoundingClientRect();
+        const maxW = Math.max(240, Math.min(540, Math.floor(rect.width * 0.42)));
+        const raw = side === 'left' ? e.clientX - rect.left : rect.right - e.clientX;
+        const clamped = Math.max(180, Math.min(maxW, Math.round(raw)));
+        wb.style.setProperty(cssVar, `${clamped}px`);
+      });
+
+      const endDrag = (e: PointerEvent) => {
+        if (!dragging) return;
+        dragging = false;
+        el.classList.remove('dragging');
+        if (el.hasPointerCapture(e.pointerId)) el.releasePointerCapture(e.pointerId);
+        const cur = wb.style.getPropertyValue(cssVar).replace('px', '').trim();
+        if (cur) {
+          try { localStorage.setItem(storageKey, cur); } catch { /* ignore */ }
+        }
+      };
+      el.addEventListener('pointerup', endDrag);
+      el.addEventListener('pointercancel', endDrag);
+    };
+
+    setup(leftRes, 'left', LEFT_KEY);
+    setup(rightRes, 'right', RIGHT_KEY);
+  }
+
+  private bindProjectManager(): void {
+    document.getElementById('btn-projects')?.addEventListener('click', () => this.openProjectModal());
+    document.getElementById('btn-projects-close')?.addEventListener('click', () => this.closeProjectModal());
+    const modal = document.getElementById('project-modal');
+    modal?.addEventListener('click', (e) => {
+      if (e.target === modal) this.closeProjectModal();
+    });
+
+    document.getElementById('btn-save-project')?.addEventListener('click', () => {
+      void this.saveCurrentProjectAction();
+    });
+  }
+
+  private async saveCurrentProjectAction(customName?: string): Promise<SavedProject> {
+    if (this.activeProjectId && !customName) {
+      const existing = this.savedProjects.find((p) => p.id === this.activeProjectId);
+      const name = existing?.name ?? this.model.name;
+      const snap = this.buildProjectSnapshot(this.activeProjectId, name, existing?.createdAt);
+      await saveProject(snap);
+      this.savedProjects = await listProjects();
+      this.populateModelSelect();
+      this.showToast(`Projekt „${snap.name}“ gespeichert.`);
+      return snap;
+    }
+
+    const base = (customName ?? this.model.name.replace(/\.(step|stp)$/i, '')).trim() || 'Neues Projekt';
+    const snap = this.buildProjectSnapshot(createProjectId(), base);
+    await saveProject(snap);
+    this.savedProjects = await listProjects();
+    this.activeProjectId = snap.id;
+    this.activeBuiltinKey = null;
+    this.model.name = snap.name;
+    this.populateModelSelect();
+    this.showToast(`Als Projekt „${snap.name}“ gespeichert.`);
+    return snap;
+  }
+
+  private exportProjectToFile(proj: SavedProject): void {
+    const json = serializeProjectToJson(proj);
+    const blob = new Blob([json], { type: 'application/json' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    const safeName = proj.name.replace(/[^a-zA-Z0-9äöüÄÖÜß._-]+/g, '_');
+    a.href = url;
+    a.download = `${safeName}.gdt3d.json`;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+    this.showToast(`Projektdatei „${safeName}.gdt3d.json“ heruntergeladen.`);
+  }
+
+  private openProjectModal(): void {
+    this.closePopovers();
+    this.renderProjectModal();
+    document.getElementById('project-modal')?.classList.add('open');
+  }
+
+  private closeProjectModal(): void {
+    document.getElementById('project-modal')?.classList.remove('open');
+  }
+
+  private renderProjectModal(): void {
+    const body = document.getElementById('project-modal-body');
+    if (!body) return;
+
+    const activeProj = this.activeProjectId
+      ? this.savedProjects.find((p) => p.id === this.activeProjectId) ?? null
+      : null;
+    const currentDisplayName = activeProj?.name ?? this.model.name.replace(/\.(step|stp)$/i, '');
+
+    const activeHtml = `<div class="proj-active-box">`
+      + `<div class="form-label"><span>Aktives Modell ${activeProj ? '(gespeichertes Projekt)' : '(Referenzmodell)'}</span><span>${this.model.partNames.length} Bauteil(e) · ${this.tolerances.length} Tol.</span></div>`
+      + `<div class="proj-row-flex">`
+      + `<input type="text" id="proj-active-name" class="form-input" value="${escapeHtml(currentDisplayName)}" placeholder="Projektname…" />`
+      + (activeProj
+        ? `<button type="button" id="proj-rename-active" class="btn btn-sm btn-primary">Umbenennen</button>`
+        : `<button type="button" id="proj-save-builtin" class="btn btn-sm btn-primary">💾 Als Projekt speichern</button>`)
+      + `<button type="button" id="proj-dup-active" class="btn btn-sm" title="Kopie des aktuellen Standes anlegen">📋 Kopieren</button>`
+      + `<button type="button" id="proj-export-active" class="btn btn-sm" title="Lokal als .gdt3d.json-Datei speichern">⬇ .gdt3d.json</button>`
+      + `</div></div>`;
+
+    const importBarHtml = `<div class="proj-row-flex">`
+      + `<button type="button" id="proj-btn-step" class="btn btn-sm btn-primary">⬆ STEP importieren</button>`
+      + `<button type="button" id="proj-btn-json" class="btn btn-sm">⬆ .gdt3d.json laden</button>`
+      + `</div>`;
+
+    const fmtDate = (ts: number) =>
+      new Date(ts).toLocaleString('de-DE', {
+        day: '2-digit',
+        month: '2-digit',
+        hour: '2-digit',
+        minute: '2-digit',
+      });
+
+    const listHtml = this.savedProjects.length === 0
+      ? `<div style="color:var(--text-muted); font-size:11.5px; padding:8px 2px;">Noch keine gespeicherten Projekte. Importiere eine STEP-Datei oder speichere das aktuelle Modell oben.</div>`
+      : `<div class="form-label"><span>Gespeicherte Projekte (${this.savedProjects.length})</span><span>Lokal im Browser (IndexedDB)</span></div>`
+        + `<div class="proj-list">`
+        + this.savedProjects
+          .map((p) => {
+            const isAct = p.id === this.activeProjectId;
+            const faceCnt = p.model.features.filter((f) => !f.derived).length;
+            return `<div class="proj-item ${isAct ? 'active' : ''}">`
+              + `<div class="proj-item-info">`
+              + `<div class="proj-item-name" title="${escapeHtml(p.name)}">${isAct ? '● ' : ''}${escapeHtml(p.name)}</div>`
+              + `<div class="proj-item-meta">${p.model.partNames.length} Teil(e) · ${faceCnt} Flächen · ${p.tolerances.length} Tol. · ${fmtDate(p.updatedAt)}</div>`
+              + `</div>`
+              + `<div class="proj-item-actions">`
+              + (isAct ? '' : `<button type="button" class="btn btn-sm btn-primary" data-proj-open="${p.id}">Öffnen</button>`)
+              + `<button type="button" class="btn btn-sm" data-proj-copy="${p.id}" title="Projekt duplizieren">📋</button>`
+              + `<button type="button" class="btn btn-sm" data-proj-export="${p.id}" title="Als .gdt3d.json herunterladen">⬇</button>`
+              + `<button type="button" class="btn btn-sm" data-proj-del="${p.id}" title="Projekt löschen">🗑</button>`
+              + `</div></div>`;
+          })
+          .join('')
+        + `</div>`;
+
+    body.innerHTML = activeHtml + importBarHtml + listHtml;
+
+    const nameInp = body.querySelector<HTMLInputElement>('#proj-active-name');
+
+    body.querySelector('#proj-rename-active')?.addEventListener('click', async () => {
+      if (!activeProj) return;
+      const nextName = (nameInp?.value ?? '').trim();
+      if (!nextName) return;
+      const snap = this.buildProjectSnapshot(activeProj.id, nextName, activeProj.createdAt);
+      await saveProject(snap);
+      this.savedProjects = await listProjects();
+      this.model.name = nextName;
+      this.populateModelSelect();
+      this.renderProjectModal();
+      this.showToast(`Projekt in „${nextName}“ umbenannt.`);
+    });
+
+    body.querySelector('#proj-save-builtin')?.addEventListener('click', async () => {
+      const nextName = (nameInp?.value ?? '').trim() || currentDisplayName;
+      await this.saveCurrentProjectAction(nextName);
+      this.renderProjectModal();
+    });
+
+    body.querySelector('#proj-dup-active')?.addEventListener('click', async () => {
+      const baseName = (nameInp?.value ?? '').trim() || currentDisplayName;
+      const src = activeProj ?? this.buildProjectSnapshot(createProjectId(), baseName);
+      const copy = cloneProjectRecord(src, `${baseName} (Kopie)`);
+      await saveProject(copy);
+      this.savedProjects = await listProjects();
+      this.applySavedProject(copy);
+      this.renderProjectModal();
+      this.showToast(`Kopie „${copy.name}“ angelegt.`);
+    });
+
+    body.querySelector('#proj-export-active')?.addEventListener('click', () => {
+      const baseName = (nameInp?.value ?? '').trim() || currentDisplayName;
+      const snap = this.buildProjectSnapshot(this.activeProjectId ?? createProjectId(), baseName);
+      this.exportProjectToFile(snap);
+    });
+
+    body.querySelector('#proj-btn-step')?.addEventListener('click', () => {
+      this.closeProjectModal();
+      this.el<HTMLInputElement>('step-file-input').click();
+    });
+
+    body.querySelector('#proj-btn-json')?.addEventListener('click', () => {
+      this.closeProjectModal();
+      document.getElementById('project-file-input')?.click();
+    });
+
+    body.querySelectorAll<HTMLButtonElement>('[data-proj-open]').forEach((b) => {
+      b.addEventListener('click', () => {
+        const p = this.savedProjects.find((x) => x.id === b.dataset.projOpen);
+        if (p) {
+          this.applySavedProject(p);
+          this.closeProjectModal();
+          this.showToast(`Projekt „${p.name}“ geöffnet.`);
+        }
+      });
+    });
+
+    body.querySelectorAll<HTMLButtonElement>('[data-proj-copy]').forEach((b) => {
+      b.addEventListener('click', async () => {
+        const src = this.savedProjects.find((x) => x.id === b.dataset.projCopy);
+        if (!src) return;
+        const copy = cloneProjectRecord(src, `${src.name} (Kopie)`);
+        await saveProject(copy);
+        this.savedProjects = await listProjects();
+        this.populateModelSelect();
+        this.renderProjectModal();
+        this.showToast(`Projekt „${copy.name}“ kopiert.`);
+      });
+    });
+
+    body.querySelectorAll<HTMLButtonElement>('[data-proj-export]').forEach((b) => {
+      b.addEventListener('click', () => {
+        const src = this.savedProjects.find((x) => x.id === b.dataset.projExport);
+        if (src) this.exportProjectToFile(src);
+      });
+    });
+
+    body.querySelectorAll<HTMLButtonElement>('[data-proj-del]').forEach((b) => {
+      b.addEventListener('click', async () => {
+        const id = b.dataset.projDel!;
+        const target = this.savedProjects.find((x) => x.id === id);
+        if (!target) return;
+        await deleteProject(id);
+        this.savedProjects = await listProjects();
+        if (this.activeProjectId === id) {
+          this.activeProjectId = null;
+          if (this.savedProjects.length > 0) {
+            this.applySavedProject(this.savedProjects[0]);
+          } else {
+            this.applyModel(BUILTIN_MODELS[0].create(), BUILTIN_MODELS[0].id);
+          }
+        } else {
+          this.populateModelSelect();
+        }
+        this.renderProjectModal();
+        this.showToast(`Projekt „${target.name}“ gelöscht.`);
+      });
+    });
+  }
+
   private bindAssemblyControls(): void {
     const slExp = document.getElementById('sl-explode') as HTMLInputElement | null;
     const valExp = document.getElementById('val-explode');
@@ -1683,13 +2163,14 @@ export class AppController {
         assemblyChainReport: this.assemblyChainReport,
         rebuildGeometry: true,
       });
+      this.scheduleAutoSave();
     });
 
     const colBtn = document.getElementById('btn-part-colors') as HTMLButtonElement | null;
     colBtn?.addEventListener('click', () => {
       this.assemblyView.colorByPart = !this.assemblyView.colorByPart;
       colBtn.classList.toggle('active', this.assemblyView.colorByPart);
-      this.refreshAll(false);
+      this.refreshAll(true);
     });
 
     const resetBtn = document.getElementById('btn-parts-reset') as HTMLButtonElement | null;
@@ -1746,14 +2227,40 @@ export class AppController {
       const integralCount = model.features.filter((f) => !f.derived).length;
       const axisCount = model.features.filter((f) => f.derived).length;
       this.applyModel(model);
+
+      // Immediately persist imported STEP model as a clean editable project in IndexedDB!
+      const cleanName = file.name.replace(/\.(step|stp)$/i, '').trim() || file.name;
+      const snap = this.buildProjectSnapshot(createProjectId(), cleanName);
+      snap.sourceFileName = file.name;
+      await saveProject(snap);
+      this.savedProjects = await listProjects();
+      this.activeProjectId = snap.id;
+      this.activeBuiltinKey = null;
+      this.model.name = cleanName;
+      this.populateModelSelect();
+
       const engineLbl = model.source === 'step-wasm' ? 'OpenCascade-WASM' : 'STEP-ASCII-Parser';
       this.showToast(
-        `${file.name}: ${integralCount} B-Rep-Flächen + ${axisCount} Achsen erkannt (${engineLbl}).`,
+        `„${cleanName}“ importiert & gespeichert (${integralCount} Flächen, ${axisCount} Achsen, ${engineLbl}) – Bezüge & Toleranzen frei wählbar.`,
       );
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       this.showToast(msg);
       this.el<HTMLElement>('vp-status').textContent = 'STEP-Import fehlgeschlagen';
+    }
+  }
+
+  private async loadProjectFile(file: File): Promise<void> {
+    try {
+      const text = await file.text();
+      const proj = deserializeProjectFromJson(text);
+      await saveProject(proj);
+      this.savedProjects = await listProjects();
+      this.applySavedProject(proj);
+      this.showToast(`Projekt „${proj.name}“ geladen & gespeichert.`);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      this.showToast(msg);
     }
   }
 
@@ -1794,8 +2301,10 @@ export class AppController {
       const file = e.dataTransfer?.files?.[0];
       if (file && /\.(step|stp)$/i.test(file.name)) {
         await this.loadStepFile(file);
+      } else if (file && /\.json$/i.test(file.name)) {
+        await this.loadProjectFile(file);
       } else if (file) {
-        this.showToast('Bitte eine CAD-Datei im Format .step oder .stp ablegen.');
+        this.showToast('Bitte eine .step-, .stp- oder .gdt3d.json-Datei ablegen.');
       }
     });
   }
@@ -1821,11 +2330,15 @@ export class AppController {
       }
       this.deform.playing = !this.deform.playing;
       syncPlayBtn();
+      if (this.deform.playing && !this.tolerances.some((t) => t.active)) {
+        this.showToast('Noch keine aktive Toleranz vergeben – bitte erst eine Toleranz zuweisen, um die Verformung zu sehen.');
+      }
       this.refreshAll(true);
     });
 
     this.el<HTMLButtonElement>('btn-phase-reset').addEventListener('click', () => {
       this.deform.phase = 0.22;
+      this.phaseDir = 1;
       this.el<HTMLInputElement>('sl-phase').value = '0.22';
       this.refreshAll(true);
     });
@@ -1878,6 +2391,15 @@ export class AppController {
     bindFine('sl-tilt', 'val-tilt', 'tilt');
     bindFine('sl-bend', 'val-bend', 'axisBend');
     bindFine('sl-speed', 'val-speed', 'speed', '×');
+
+    const slContact = document.getElementById('sl-contact-size') as HTMLInputElement | null;
+    const valContact = document.getElementById('val-contact-size');
+    slContact?.addEventListener('input', () => {
+      const v = Number(slContact.value);
+      this.deform.contactPointScale = Number.isFinite(v) ? v : 1.0;
+      if (valContact) valContact.textContent = `${formatDinDecimal(this.deform.contactPointScale, 1)}×`;
+      this.refreshAll(true);
+    });
   }
 
   private bindEditor(): void {
@@ -2006,11 +2528,13 @@ export class AppController {
     document.addEventListener('keydown', (e) => {
       if (e.key === 'Escape') {
         this.closePopovers();
+        this.closeProjectModal();
         return;
       }
       if (e.code === 'Space') {
         const tag = (document.activeElement?.tagName ?? '').toLowerCase();
         if (tag === 'input' || tag === 'select' || tag === 'textarea' || tag === 'button') return;
+        if (document.getElementById('project-modal')?.classList.contains('open')) return;
         e.preventDefault();
         this.el<HTMLButtonElement>('btn-play').click();
       }
@@ -2024,7 +2548,16 @@ export class AppController {
       this.lastAnimTime = now;
 
       if (this.deform.enabled && this.deform.playing) {
-        this.deform.phase = (this.deform.phase + dt * this.deform.speed * 0.32) % 1;
+        // True jump-free ping-pong oscillation between 0 and 1 (forward -> reverse -> forward)
+        let next = this.deform.phase + this.phaseDir * dt * this.deform.speed * 0.36;
+        if (next >= 1) {
+          next = 1 - (next - 1);
+          this.phaseDir = -1;
+        } else if (next <= 0) {
+          next = -next;
+          this.phaseDir = 1;
+        }
+        this.deform.phase = Math.max(0, Math.min(1, next));
         this.el<HTMLInputElement>('sl-phase').value = this.deform.phase.toFixed(3);
         this.viewport.syncState({
           datums: this.datums,

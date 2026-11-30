@@ -29,10 +29,22 @@
             accept=".step,.stp,.STEP,.STP"
             hidden
           />
-          <button type="button" id="btn-upload-step" class="btn btn-primary" title="Eigene CAD-STEP-Datei (.step / .stp) laden">
+          <input
+            type="file"
+            id="project-file-input"
+            accept=".json,.gdt3d.json"
+            hidden
+          />
+          <button type="button" id="btn-upload-step" class="btn btn-primary" title="Eigene CAD-STEP-Datei (.step / .stp) importieren &amp; speichern">
             ⬆ STEP laden
           </button>
-          <select id="model-select" class="tb-select" title="Vorinstalliertes Referenzmodell wählen"></select>
+          <select id="model-select" class="tb-select" title="Gespeichertes Projekt oder Referenzmodell wählen"></select>
+          <button type="button" id="btn-save-project" class="btn btn-sm" title="Aktuelles Projekt speichern (oder Referenzmodell als eigenes Projekt kopieren)">
+            💾
+          </button>
+          <button type="button" id="btn-projects" class="btn btn-sm" title="Projekt-Manager: Umbenennen, Kopieren, Löschen &amp; .gdt3d.json Export/Import">
+            📁 Projekte
+          </button>
         </div>
 
         <div class="tb-group">
@@ -77,8 +89,8 @@
         </div>
       </header>
 
-      <!-- MAIN 3-COLUMN WORKBENCH -->
-      <main class="workbench">
+      <!-- MAIN 3-COLUMN WORKBENCH WITH DRAGGABLE SPLITTERS -->
+      <main class="workbench" id="workbench">
         <!-- LEFT DOCK COLUMN -->
         <aside id="dock-left" class="dock-col left" data-col="left">
           <!-- Panel 1: Element Tree -->
@@ -100,7 +112,7 @@
                   </label>
                 </div>
                 <div class="asm-row asm-btn-row">
-                  <button type="button" id="btn-part-colors" class="btn btn-sm btn-toggle active" title="Einzelteile farblich unterscheiden">
+                  <button type="button" id="btn-part-colors" class="btn btn-sm btn-toggle active" title="Bauteil-Primärfarben + abgestufte Achsen- &amp; Toleranzfarben ein-/ausschalten">
                     🎨 Teilefarben
                   </button>
                   <button type="button" id="btn-parts-reset" class="btn btn-sm" title="Alle Bauteile einblenden &amp; Explosion zurücksetzen">
@@ -140,6 +152,8 @@
           </section>
         </aside>
 
+        <div id="resizer-left" class="dock-resizer" role="separator" aria-orientation="vertical" title="Linke Leiste breiter/schmaler ziehen (Doppelklick: Standard)"></div>
+
         <!-- CENTER 3D STAGE + BLENDER PLAYBACK BAR -->
         <section class="center-stage">
           <div id="viewport-wrap" class="viewport-wrap">
@@ -148,7 +162,7 @@
               LMB: Drehen · RMB-Ziehen: Pan · RMB: Menü · Shift: Tiefe
             </div>
             <div id="step-drop-overlay" class="step-drop-overlay">
-              <strong>STEP-Datei hier ablegen (.step / .stp)</strong>
+              <strong>STEP- oder Projektdatei hier ablegen (.step / .stp / .gdt3d.json)</strong>
               <span>Automatische Flächen- &amp; Achserkennung (OpenCascade B-Rep)</span>
             </div>
           </div>
@@ -172,12 +186,12 @@
                 max="1"
                 step="0.005"
                 value="0.22"
-                title="Animationsphase (0–1)"
+                title="Animationsphase (0–1, pendelt im Play-Modus hin und her)"
               />
 
               <label class="pb-slider-group" title="Visuelle Überhöhung (Zonen & Oberfläche synchron skaliert)">
                 Überhöhung
-                <input type="range" id="sl-amp" min="15" max="220" step="5" value="85" />
+                <input type="range" id="sl-amp" min="15" max="1000" step="5" value="85" />
                 <span class="pb-mono" id="val-amp">85×</span>
               </label>
 
@@ -189,7 +203,7 @@
 
               <span class="pb-util-badge" id="pb-util">In Zone ✓</span>
 
-              <button type="button" id="btn-manual-sliders" class="btn btn-sm" title="Manuelle Welle / Kippung / Achsbiegung einblenden">
+              <button type="button" id="btn-manual-sliders" class="btn btn-sm" title="Manuelle Welle / Kippung / Achsbiegung / Kontaktpunktgröße einblenden">
                 ⚙ Fein
               </button>
             </div>
@@ -215,9 +229,16 @@
                 <input type="range" id="sl-speed" min="0.1" max="1.6" step="0.1" value="0.4" />
                 <span class="pb-mono" id="val-speed">0,4×</span>
               </label>
+              <label class="pb-slider-group" title="Größe der gelben ISO-5459-Berührungspunkte einstellen">
+                Kontaktpunkte
+                <input type="range" id="sl-contact-size" min="0.4" max="2.0" step="0.1" value="1.0" />
+                <span class="pb-mono" id="val-contact-size">1,0×</span>
+              </label>
             </div>
           </div>
         </section>
+
+        <div id="resizer-right" class="dock-resizer" role="separator" aria-orientation="vertical" title="Rechte Leiste breiter/schmaler ziehen (Doppelklick: Standard)"></div>
 
         <!-- RIGHT DOCK COLUMN -->
         <aside id="dock-right" class="dock-col right" data-col="right">
@@ -322,6 +343,17 @@
 
     <!-- INLINE FCF CELL EDIT POPOVER -->
     <div id="inline-popover" class="inline-popover" role="dialog" aria-label="Toleranz bearbeiten"></div>
+
+    <!-- PROJECT MANAGER MODAL -->
+    <div id="project-modal" class="modal-backdrop" role="dialog" aria-modal="true" aria-label="Projekt-Manager">
+      <div class="modal-card">
+        <div class="modal-head">
+          <h2>📁 Projekte &amp; STEP-Bibliothek</h2>
+          <button type="button" id="btn-projects-close" class="panel-head-btn" title="Schließen">×</button>
+        </div>
+        <div class="modal-body" id="project-modal-body"></div>
+      </div>
+    </div>
 
     <!-- TOAST -->
     <div id="toast" class="toast" role="status" aria-live="polite"></div>

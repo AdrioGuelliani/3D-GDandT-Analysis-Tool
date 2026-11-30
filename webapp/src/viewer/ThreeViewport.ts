@@ -1,7 +1,12 @@
 import * as THREE from 'three';
 import type { CadFeature, CadModel, Vec3 } from '../cad/types';
 import { clamp, orthoBasis, vAdd, vDot, vScale, vSub } from '../cad/vec3';
-import { computePartExplodeOffsets, getPartColorNum } from '../gdt/assemblyChain';
+import {
+  computePartExplodeOffsets,
+  getPartColorHierarchy,
+  getPartColorNum,
+  hexNumToCss,
+} from '../gdt/assemblyChain';
 import { computeCombinedEnvelope } from '../gdt/combinedEnvelope';
 import {
   drawCanvasTolSymbol,
@@ -693,14 +698,34 @@ export class ThreeViewport {
     }
   }
 
+  private usePartColorHierarchy(): boolean {
+    return Boolean(this.model && this.assemblyView.colorByPart && this.model.partNames.length > 1);
+  }
+
+  private getPartDerivedHex(partName: string): number {
+    if (!this.model || !this.usePartColorHierarchy()) return 0xef4444;
+    const idx = Math.max(0, this.model.partNames.indexOf(partName));
+    return getPartColorHierarchy(idx, this.isLightTheme, this.model.partColors?.[partName]).derived;
+  }
+
+  private getPartZoneHex(partName: string, fallbackHexCss: string): number {
+    if (!this.model || !this.usePartColorHierarchy()) {
+      return new THREE.Color(fallbackHexCss).getHex();
+    }
+    const idx = Math.max(0, this.model.partNames.indexOf(partName));
+    return getPartColorHierarchy(idx, this.isLightTheme, this.model.partColors?.[partName]).zone;
+  }
+
   private updateCenterlineColors(): void {
     this.centerlineGroup.traverse((obj) => {
       const fid = obj.userData?.featureId as string | undefined;
       if (!fid) return;
+      const partName = obj.userData?.partName as string | undefined;
       const isDrop = fid === this.dropTargetId;
       const isSel = fid === this.selectedId;
       const isHov = fid === this.hoveredId;
-      const hex = isDrop ? 0x06b6d4 : isSel ? 0xf97316 : isHov ? 0x38bdf8 : 0xef4444;
+      const baseHex = partName ? this.getPartDerivedHex(partName) : 0xef4444;
+      const hex = isDrop ? 0x06b6d4 : isSel ? 0xf97316 : isHov ? 0x38bdf8 : baseHex;
       if (obj instanceof THREE.Line) {
         const mat = obj.material as THREE.LineDashedMaterial;
         mat.color.setHex(hex);
@@ -864,9 +889,11 @@ export class ThreeViewport {
           pts.push(new THREE.Vector3(p[0], p[1], p[2]));
         }
 
+        const baseAxisHex = this.getPartDerivedHex(feat.partName);
+        const axisHex = isDrop ? 0x06b6d4 : isSel ? 0xf97316 : isHov ? 0x38bdf8 : baseAxisHex;
         const lineGeo = new THREE.BufferGeometry().setFromPoints(pts);
         const lineMat = new THREE.LineDashedMaterial({
-          color: isDrop ? 0x06b6d4 : isSel ? 0xf97316 : isHov ? 0x38bdf8 : 0xef4444,
+          color: axisHex,
           dashSize: Math.max(1.2, len * 0.09),
           gapSize: Math.max(0.6, len * 0.04),
           depthTest: false,
@@ -874,19 +901,19 @@ export class ThreeViewport {
           opacity: isSel || isHov || isDrop ? 1.0 : 0.92,
         });
         const line = new THREE.Line(lineGeo, lineMat);
-        line.userData = { featureId: feat.id };
+        line.userData = { featureId: feat.id, partName: feat.partName };
         line.computeLineDistances();
         line.renderOrder = 20;
         this.centerlineGroup.add(line);
 
         // End cross-markers for clear clickability
         const markerMat = new THREE.MeshBasicMaterial({
-          color: isDrop ? 0x06b6d4 : isSel ? 0xf97316 : isHov ? 0x38bdf8 : 0xef4444,
+          color: axisHex,
           depthTest: false,
         });
         for (const endPt of [pts[0], pts[pts.length - 1]]) {
           const dot = new THREE.Mesh(markerGeo.clone(), markerMat);
-          dot.userData = { featureId: feat.id };
+          dot.userData = { featureId: feat.id, partName: feat.partName };
           dot.position.copy(endPt);
           dot.renderOrder = 21;
           this.centerlineGroup.add(dot);
@@ -903,7 +930,7 @@ export class ThreeViewport {
         const feat = this.model.features.find((f) => f.id === tol.targetId);
         if (!feat || this.getPartMode(feat.partName) === 'hidden') continue;
         const partOff = this.getPartOffset(feat.partName);
-        const col = new THREE.Color(TOL_META[tol.type].color);
+        const col = new THREE.Color(this.getPartZoneHex(feat.partName, TOL_META[tol.type].color));
         const halfVisual = Math.max(0.15, 0.5 * tol.valueMm * visScale);
 
         if (feat.type === 'plane') {
@@ -1175,8 +1202,13 @@ export class ThreeViewport {
         gridLines.renderOrder = 16;
         this.assocDatumGroup.add(gridLines);
 
-        // 3 Gold Contact Peak Spheres (ISO 5459 tripod contact points!)
-        const dotGeo = new THREE.SphereGeometry(Math.max(0.55, this.model.diag * 0.013), 14, 14);
+        // 3 Gold Contact Peak Spheres (ISO 5459 tripod contact points – smaller & user-scalable!)
+        const dotScale = clamp(state.contactPointScale ?? 1.0, 0.35, 2.5);
+        const dotGeo = new THREE.SphereGeometry(
+          Math.max(0.24, this.model.diag * 0.0062) * dotScale,
+          14,
+          14,
+        );
         const dotMat = new THREE.MeshBasicMaterial({ color: peakCol, depthTest: false });
         for (const cp of ap.contactPoints) {
           const shiftedCp = vAdd(cp, partOff);
@@ -1520,23 +1552,87 @@ export class ThreeViewport {
       return cy;
     };
 
+    const center2D = this.projectToScreen(this.model.center) ?? { x: this.width * 0.5, y: this.height * 0.5, camD: 1 };
+    const datumFeats: Array<{ lbl: DatumLabel; feat: CadFeature }> = [];
     for (const lbl of ['A', 'B', 'C'] as DatumLabel[]) {
       const fid = this.datums[lbl];
       if (!fid) continue;
       const feat = this.model.features.find((f) => f.id === fid);
-      if (!feat || this.getPartMode(feat.partName) === 'hidden') continue;
+      if (feat && this.getPartMode(feat.partName) !== 'hidden') datumFeats.push({ lbl, feat });
+    }
 
-      const rawAnchor =
-        feat.type === 'plane'
-          ? vAdd(feat.origin, vScale(feat.axis, 0.2))
-          : vAdd(feat.origin, vScale(feat.axis, feat.axialMin));
+    const pickPlaneRimPoint = (feat: CadFeature, datumIndex: number): Vec3 => {
+      const [e1, e2] = orthoBasis(feat.axis);
+      // Preferred outward radial direction in the plane, rotated per datum letter so multiple plane datums separate
+      const prefAng = -0.65 + datumIndex * 1.4;
+      const prefDir = vAdd(vScale(e1, Math.cos(prefAng)), vScale(e2, Math.sin(prefAng)));
+      if (feat.mesh && feat.mesh.positions.length >= 9) {
+        const pos = feat.mesh.positions;
+        let bestPt: Vec3 | null = null;
+        let bestScore = -Infinity;
+        for (let i = 0; i < pos.length; i += 3) {
+          const p: Vec3 = [pos[i], pos[i + 1], pos[i + 2]];
+          const rel = vSub(p, feat.origin);
+          const u = vDot(rel, e1);
+          const v = vDot(rel, e2);
+          const r = Math.hypot(u, v);
+          if (r < 1e-4) continue;
+          const align = vDot(rel, prefDir) / r; // [-1, +1]
+          // Strongly favor actual material points near the outer rim along prefDir (away from center holes/axes!)
+          const score = r * (0.65 + 0.55 * align);
+          if (score > bestScore) {
+            bestScore = score;
+            bestPt = p;
+          }
+        }
+        if (bestPt) return bestPt;
+      }
+      return vAdd(feat.origin, vScale(prefDir, (feat.radius ?? 10) * 0.82));
+    };
+
+    datumFeats.forEach(({ lbl, feat }, idx) => {
+      let rawAnchor: Vec3;
+      if (feat.type === 'plane') {
+        rawAnchor = pickPlaneRimPoint(feat, idx);
+      } else if (feat.type === 'axis' || feat.type === 'cylinder' || feat.type === 'cone') {
+        // Place axis/cylinder datum cleanly on the centerline extension farthest from any planar datum
+        const len = Math.max(1, feat.axialMax - feat.axialMin);
+        const pad = len * 0.14;
+        const pLo = vAdd(feat.origin, vScale(feat.axis, feat.axialMin - pad));
+        const pHi = vAdd(feat.origin, vScale(feat.axis, feat.axialMax + pad));
+        const planeDatum = datumFeats.find((d) => d.feat.type === 'plane')?.feat;
+        if (planeDatum) {
+          const dLo = Math.hypot(
+            pLo[0] - planeDatum.origin[0],
+            pLo[1] - planeDatum.origin[1],
+            pLo[2] - planeDatum.origin[2],
+          );
+          const dHi = Math.hypot(
+            pHi[0] - planeDatum.origin[0],
+            pHi[1] - planeDatum.origin[1],
+            pHi[2] - planeDatum.origin[2],
+          );
+          rawAnchor = dHi >= dLo ? pHi : pLo;
+        } else {
+          rawAnchor = pLo;
+        }
+      } else {
+        rawAnchor = vAdd(feat.origin, [0, 0, -(feat.radius ?? 5)]);
+      }
+
       const anchor3D = this.shiftPt(rawAnchor, feat.partName);
       const p2 = this.projectToScreen(anchor3D);
-      if (!p2) continue;
+      if (!p2) return;
 
-      const offsetX = p2.x < this.width * 0.5 ? -46 : 46;
-      const bx = clamp(p2.x + offsetX, 34, this.width - 34);
-      const by = reserveY(bx, clamp(p2.y + 18, 28, this.height - 28), 32, 24);
+      // Fan leader outward from projected model center so plane & axis flags never collide
+      const dxC = p2.x - center2D.x;
+      const dyC = p2.y - center2D.y;
+      const dC = Math.hypot(dxC, dyC);
+      const dirX = dC > 10 ? dxC / dC : idx % 2 === 0 ? -1 : 1;
+      const dirY = dC > 10 ? dyC / dC : feat.type === 'plane' ? 0.55 : -0.65;
+      const leadDist = feat.type === 'plane' ? 54 : 62;
+      const bx = clamp(p2.x + dirX * leadDist, 34, this.width - 34);
+      const by = reserveY(bx, clamp(p2.y + dirY * leadDist, 28, this.height - 28), 32, 24);
 
       ctx.save();
       ctx.strokeStyle = '#10b981';
@@ -1547,11 +1643,16 @@ export class ThreeViewport {
       ctx.lineTo(bx, by);
       ctx.stroke();
 
-      // Solid DIN datum triangle at anchor
+      // Solid DIN datum triangle oriented neatly at anchor
+      const ang = Math.atan2(by - p2.y, bx - p2.x);
+      const tx = Math.cos(ang);
+      const ty = Math.sin(ang);
+      const px = -ty;
+      const py = tx;
       ctx.beginPath();
       ctx.moveTo(p2.x, p2.y);
-      ctx.lineTo(p2.x - 5, p2.y + 8);
-      ctx.lineTo(p2.x + 5, p2.y + 8);
+      ctx.lineTo(p2.x + tx * 8 + px * 5, p2.y + ty * 8 + py * 5);
+      ctx.lineTo(p2.x + tx * 8 - px * 5, p2.y + ty * 8 - py * 5);
       ctx.closePath();
       ctx.fill();
 
@@ -1567,7 +1668,7 @@ export class ThreeViewport {
       ctx.textBaseline = 'middle';
       ctx.fillText(lbl, bx, by + 0.5);
       ctx.restore();
-    }
+    });
 
     // 3. DIN EN ISO 1101 Feature Control Frame Callouts
     if (this.deformState?.showFcfLabels) {
@@ -1576,6 +1677,7 @@ export class ThreeViewport {
         const feat = this.model.features.find((f) => f.id === tol.targetId);
         if (!feat || this.getPartMode(feat.partName) === 'hidden') continue;
         const meta = TOL_META[tol.type];
+        const fcfColor = hexNumToCss(this.getPartZoneHex(feat.partName, meta.color));
         const dia =
           feat.type === 'sphere' && tol.type === 'position'
             ? 'S⌀'
@@ -1615,14 +1717,14 @@ export class ThreeViewport {
 
         ctx.save();
         // Leader line
-        ctx.strokeStyle = meta.color;
+        ctx.strokeStyle = fcfColor;
         ctx.lineWidth = 1.4;
         ctx.beginPath();
         ctx.moveTo(p2.x, p2.y);
         ctx.lineTo(side > 0 ? x0 : x0 + totalW, cy);
         ctx.stroke();
 
-        ctx.fillStyle = meta.color;
+        ctx.fillStyle = fcfColor;
         ctx.beginPath();
         ctx.arc(p2.x, p2.y, 3, 0, Math.PI * 2);
         ctx.fill();
@@ -1635,11 +1737,11 @@ export class ThreeViewport {
         ctx.strokeRect(x0, y0, totalW, hBox);
 
         // Left colored accent bar
-        ctx.fillStyle = meta.color;
+        ctx.fillStyle = fcfColor;
         ctx.fillRect(x0, y0, 3, hBox);
 
         // Symbol cell
-        drawCanvasTolSymbol(ctx, tol.type, x0 + wSym * 0.5 + 1, cy, 13, meta.color);
+        drawCanvasTolSymbol(ctx, tol.type, x0 + wSym * 0.5 + 1, cy, 13, fcfColor);
 
         // Dividers & Value cell
         ctx.strokeStyle = borderCol;
@@ -2005,6 +2107,14 @@ export class ThreeViewport {
     this.overlayCanvas.width = Math.floor(this.width * dpr);
     this.overlayCanvas.height = Math.floor(this.height * dpr);
     this.updateCamera();
+    if (this.model && !this.destroyed) {
+      if (this.renderer) {
+        this.renderer.render(this.scene, this.getActiveCamera());
+        this.drawHudOverlay(false);
+      } else {
+        this.drawHudOverlay(true);
+      }
+    }
   }
 
   private startLoop(): void {
