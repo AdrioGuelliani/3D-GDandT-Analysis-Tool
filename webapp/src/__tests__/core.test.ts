@@ -5,6 +5,7 @@ import {
   buildDerivedAxes,
   classifyBrepFace,
   mergeSplitCylindersAndFilterFillets,
+  subdivideFeatureMesh,
 } from '../cad/featureClassifier';
 import {
   createAufnahmestiftModel,
@@ -17,6 +18,7 @@ import { vDot, vSub } from '../cad/vec3';
 import {
   computePartExplodeOffsets,
   detectAssemblyMates,
+  getPartColorHierarchy,
   pickDefaultAssemblyClosing,
   runAssemblyChainSimulation,
 } from '../gdt/assemblyChain';
@@ -35,6 +37,13 @@ import {
 } from '../gdt/kinematics';
 import { runSdtSimulation } from '../gdt/sdtSolver';
 import type { AssemblyMate, DatumMap, DeformState, ToleranceSpec } from '../gdt/types';
+import {
+  cloneProjectRecord,
+  createProjectId,
+  deserializeProjectFromJson,
+  type SavedProject,
+  serializeProjectToJson,
+} from '../storage/projectStore';
 
 const SAMPLE_DIR = resolve(__dirname, '../../../data/sample_models');
 
@@ -601,5 +610,169 @@ describe('Assembly Explosion, Automatic Mate Detection & Multi-Part Tolerance Ch
     expect(rep.worstCaseMm).toBeGreaterThan(0.05);
   });
 });
+
+describe('STEP Mesh Subdivision, Sphere Deformation, Color Hierarchy & Project Persistence', () => {
+  it('subdivides coarse 4-vertex STEP planes and 2-ring STEP cylinders for smooth 3D deformation', async () => {
+    // 1. Coarse 4-vertex flat rectangle (2 triangles, as OpenCascade emits for flat CAD planes)
+    const rectMesh: FaceMeshData = {
+      positions: new Float32Array([0, 0, 10, 100, 0, 10, 100, 60, 10, 0, 60, 10]),
+      normals: new Float32Array([0, 0, 1, 0, 0, 1, 0, 0, 1, 0, 0, 1]),
+      indices: new Uint32Array([0, 1, 2, 0, 2, 3]),
+    };
+    const planeFeat = classifyBrepFace('F001', 'Plate', rectMesh);
+    expect(planeFeat.type).toBe('plane');
+    expect(planeFeat.mesh!.positions.length / 3).toBe(4);
+    subdivideFeatureMesh(planeFeat);
+    const nVerts = planeFeat.mesh!.positions.length / 3;
+    expect(nVerts).toBeGreaterThanOrEqual(35);
+    // Every subdivided vertex stays strictly coplanar at Z = 10
+    for (let i = 0; i < nVerts; i++) {
+      expect(planeFeat.mesh!.positions[i * 3 + 2]).toBeCloseTo(10, 4);
+    }
+
+    // 2. Real STEP cylinder loaded via OpenCascade-WASM gets intermediate axial vertices along Z in (5, 35)
+    const buf = new Uint8Array(readFileSync(resolve(SAMPLE_DIR, 'einfacher_zylinder.step')));
+    const stepModel = await loadStepBuffer(buf, 'einfacher_zylinder.step');
+    const cyl = stepModel.features.find((f) => f.type === 'cylinder')!;
+    const pos = cyl.mesh!.positions;
+    let midAxialVerts = 0;
+    for (let i = 0; i < pos.length; i += 3) {
+      const z = pos[i + 2];
+      if (z > 4 && z < 36) midAxialVerts++;
+    }
+    expect(midAxialVerts).toBeGreaterThan(20);
+
+    // Deform both plane and cylinder with tolerances -> strictly bounded and visibly deformed
+    const tols: ToleranceSpec[] = [
+      { id: 'T1', targetId: cyl.id, type: 'cylindricity', valueMm: 0.02, datums: [], active: true },
+    ];
+    const defCyl = deformFaceMesh(cyl, stepModel, tols, DEFAULT_DEFORM, 80);
+    expect(defCyl.utilizationRatio).toBeGreaterThan(0.1);
+    expect(defCyl.utilizationRatio).toBeLessThan(1.0);
+  });
+
+  it('deforms spherical B-Rep faces smoothly inside their tolerance zone', () => {
+    const pos: number[] = [];
+    const nrm: number[] = [];
+    const idx: number[] = [];
+    const R = 10;
+    const rings = 8;
+    const segs = 12;
+    for (let r = 0; r <= rings; r++) {
+      const phi = (r / rings) * Math.PI;
+      for (let s = 0; s < segs; s++) {
+        const th = (s / segs) * Math.PI * 2;
+        const nx = Math.sin(phi) * Math.cos(th);
+        const ny = Math.sin(phi) * Math.sin(th);
+        const nz = Math.cos(phi);
+        pos.push(nx * R, ny * R, nz * R);
+        nrm.push(nx, ny, nz);
+      }
+    }
+    for (let r = 0; r < rings; r++) {
+      for (let s = 0; s < segs; s++) {
+        const sn = (s + 1) % segs;
+        const a = r * segs + s;
+        const b = (r + 1) * segs + s;
+        const c = (r + 1) * segs + sn;
+        const d = r * segs + sn;
+        idx.push(a, b, c, a, c, d);
+      }
+    }
+    const sphFeat: CadFeature = {
+      id: 'F001',
+      name: 'Kugel',
+      partName: 'Part',
+      type: 'sphere',
+      derived: false,
+      parentId: null,
+      selectable: true,
+      origin: [0, 0, 0],
+      axis: [0, 0, 1],
+      radius: R,
+      length: null,
+      halfAngleDeg: null,
+      isInternal: false,
+      area: 4 * Math.PI * R * R,
+      bbox: [-R, -R, -R, R, R, R],
+      axialMin: -R,
+      axialMax: R,
+      mesh: { positions: new Float32Array(pos), normals: new Float32Array(nrm), indices: new Uint32Array(idx) },
+    };
+    const model: CadModel = {
+      id: 'sph',
+      name: 'Sphere',
+      source: 'builtin',
+      partNames: ['Part'],
+      features: [sphFeat],
+      bbox: [-R, -R, -R, R, R, R],
+      center: [0, 0, 0],
+      diag: R * 3.5,
+    };
+    const tols: ToleranceSpec[] = [
+      { id: 'T1', targetId: 'F001', type: 'position', valueMm: 0.03, datums: ['A'], active: true },
+    ];
+    const def = deformFaceMesh(sphFeat, model, tols, DEFAULT_DEFORM, 80);
+    expect(def.utilizationRatio).toBeGreaterThan(0.1);
+    expect(def.utilizationRatio).toBeLessThan(1.0);
+  });
+
+  it('derives distinct graduated primary-color shades per assembly part (body / derived / zone)', () => {
+    const p0 = getPartColorHierarchy(0, false);
+    const p1 = getPartColorHierarchy(1, false);
+    expect(p0.primary).not.toBe(p1.primary);
+    expect(p0.body).not.toBe(p0.derived);
+    expect(p0.body).not.toBe(p0.zone);
+    // Primary part colors must never collide with emerald datum green (#10b981)
+    expect(p0.primary).not.toBe(0x10b981);
+    expect(p1.primary).not.toBe(0x10b981);
+    const pGreenOverride = getPartColorHierarchy(2, false, 0x00ff00);
+    expect(pGreenOverride.primary).not.toBe(0x00ff00);
+  });
+
+  it('round-trips complete projects with binary meshes via .gdt3d.json and clones cleanly', () => {
+    const asm = createFlangeAssemblyModel();
+    const mates = detectAssemblyMates(asm);
+    const proj: SavedProject = {
+      id: createProjectId(),
+      name: 'Mein Flansch-Projekt',
+      sourceFileName: 'flansch.step',
+      createdAt: 1700000000000,
+      updatedAt: 1700000005000,
+      model: asm,
+      datums: { A: 'F001', B: 'A002', C: null },
+      tolerances: [
+        { id: 'T1', targetId: 'F001', type: 'flatness', valueMm: 0.015, datums: [], active: true },
+        { id: 'T2', targetId: 'A005', type: 'coaxiality', valueMm: 0.03, datums: ['B'], active: true },
+      ],
+      assemblyMates: mates,
+      assemblyClosing: { refFeatureId: 'F001', targetFeatureId: 'A005', direction: 'radial', functionalLimitMm: 0.1 },
+      assemblyView: { partModes: {}, colorByPart: true, explodeFactor: 0.4, showMates: true },
+      functionalLimitMm: 0.1,
+      deform: { ampScale: 120, contactPointScale: 0.8 },
+    };
+
+    const json = serializeProjectToJson(proj);
+    const restored = deserializeProjectFromJson(json);
+    expect(restored.name).toBe('Mein Flansch-Projekt');
+    expect(restored.datums).toEqual(proj.datums);
+    expect(restored.tolerances.length).toBe(2);
+    expect(restored.assemblyMates.length).toBe(mates.length);
+    expect(restored.model.features.length).toBe(asm.features.length);
+    // Verify binary Float32Array mesh round-trip is exact
+    const origPos = asm.features[0].mesh!.positions;
+    const restPos = restored.model.features[0].mesh!.positions;
+    expect(restPos.length).toBe(origPos.length);
+    for (let i = 0; i < Math.min(30, origPos.length); i++) {
+      expect(restPos[i]).toBeCloseTo(origPos[i], 6);
+    }
+
+    const copy = cloneProjectRecord(restored, 'Mein Flansch-Projekt (Kopie)');
+    expect(copy.id).not.toBe(restored.id);
+    expect(copy.name).toBe('Mein Flansch-Projekt (Kopie)');
+    expect(() => deserializeProjectFromJson('{"broken":true}')).toThrow(/Unbekanntes Dateiformat/);
+  });
+});
+
 
 

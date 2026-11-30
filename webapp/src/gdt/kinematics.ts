@@ -401,6 +401,63 @@ export function deformFaceMesh(
     };
   }
 
+  // --- SPHERICAL FACE ---
+  if (feat.type === 'sphere') {
+    const govTol = lim.oriMm > 0 ? lim.oriMm : lim.formMm;
+    const govHalf = 0.5 * govTol;
+    const rawRad = new Float64Array(nVerts);
+    const ruX = new Float64Array(nVerts);
+    const ruY = new Float64Array(nVerts);
+    const ruZ = new Float64Array(nVerts);
+    let rMin = Infinity;
+    let rMax = -Infinity;
+
+    for (let i = 0; i < nVerts; i++) {
+      const p: Vec3 = [src[i * 3], src[i * 3 + 1], src[i * 3 + 2]];
+      const ru = vUnit(vSub(p, feat.origin));
+      ruX[i] = ru[0];
+      ruY[i] = ru[1];
+      ruZ[i] = ru[2];
+      const theta = Math.atan2(ru[1], ru[0]);
+      const phiLat = Math.asin(Math.max(-1, Math.min(1, ru[2])));
+      const rw = rawAsymmetricCylinderWave(theta, phiLat, seed, drive.phaseAngle);
+      rawRad[i] = rw;
+      if (rw < rMin) rMin = rw;
+      if (rw > rMax) rMax = rw;
+    }
+
+    const rSpan = Math.max(1e-6, rMax - rMin);
+    const rMid = 0.5 * (rMin + rMax);
+    const formHalfBudget = 0.5 * lim.formMm * 0.88 * Math.min(1, Math.abs(drive.waveAmp));
+    const shiftMag =
+      lim.oriMm > 0
+        ? Math.max(0, govHalf * 0.90 - formHalfBudget) * Math.min(1, Math.hypot(drive.tiltX, drive.tiltY))
+        : 0;
+    const shiftDir = vUnit([drive.tiltX || 0.7, drive.tiltY || 0.5, 0.35 * drive.bendX]);
+    let maxDisp = 0;
+
+    for (let i = 0; i < nVerts; i++) {
+      const rn = (rawRad[i] - rMid) / (0.5 * rSpan);
+      const drMm = rn * formHalfBudget;
+      const dxMm = shiftDir[0] * shiftMag + ruX[i] * drMm;
+      const dyMm = shiftDir[1] * shiftMag + ruY[i] * drMm;
+      const dzMm = shiftDir[2] * shiftMag + ruZ[i] * drMm;
+      const mag = Math.hypot(dxMm, dyMm, dzMm);
+      if (mag > maxDisp) maxDisp = mag;
+      out[i * 3] = src[i * 3] + dxMm * visualScale;
+      out[i * 3 + 1] = src[i * 3 + 1] + dyMm * visualScale;
+      out[i * 3 + 2] = src[i * 3 + 2] + dzMm * visualScale;
+    }
+
+    return {
+      positions: out,
+      maxNormalDispMm: maxDisp,
+      maxFormSpanMm: maxDisp * 2,
+      maxRadialDispMm: maxDisp,
+      utilizationRatio: govHalf > 1e-9 ? Math.min(0.95, maxDisp / govHalf) : 0,
+    };
+  }
+
   return {
     positions: new Float32Array(src),
     maxNormalDispMm: 0,
