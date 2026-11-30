@@ -2,17 +2,24 @@ import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import {
+  buildDerivedAxes,
+  classifyBrepFace,
+  mergeSplitCylindersAndFilterFillets,
+} from '../cad/featureClassifier';
+import {
   createAufnahmestiftModel,
   createFlangeAssemblyModel,
   createSimpleCylinderModel,
 } from '../cad/sampleModels';
 import { loadStepBuffer, parseStepAsciiFallback } from '../cad/stepLoader';
+import type { CadFeature, CadModel, FaceMeshData } from '../cad/types';
 import { vDot, vSub } from '../cad/vec3';
 import { computeCombinedEnvelope } from '../gdt/combinedEnvelope';
 import {
   analyzeDrf,
   getDatumFormIssues,
   getToleranceCompatibility,
+  pickBestDrfFor,
   validateTolerance,
 } from '../gdt/dofValidator';
 import {
@@ -241,4 +248,214 @@ describe('Asymmetric Deformation Containment & DIN EN ISO 5459 Associated Datum 
       expect(signedOut).toBeLessThanOrEqual(1e-3);
     }
   });
+
+  it('computes exact zero-penetration and zero-floating-contact ISO 5459 plate on concave L-shaped face', () => {
+    // Concave L-shaped planar mesh at Z=0 where area centroid lies close to the re-entrant corner
+    const verts2D: Array<[number, number]> = [
+      [0, 0], [80, 0], [80, 18], [20, 18], [20, 90], [0, 90],
+      [40, 9], [10, 50], [10, 10],
+    ];
+    const tris = [
+      0, 1, 6, 1, 2, 6, 2, 3, 6, 3, 8, 6, 0, 6, 8,
+      0, 8, 5, 8, 3, 7, 3, 4, 7, 4, 5, 7, 8, 7, 5,
+    ];
+    const positions = new Float32Array(verts2D.flatMap(([x, y]) => [x, y, 0]));
+    const normals = new Float32Array(verts2D.flatMap(() => [0, 0, 1]));
+    const indices = new Uint32Array(tris);
+
+    const feat = classifyBrepFace('F001', 'L-Bracket', { positions, normals, indices });
+    expect(feat.type).toBe('plane');
+    const model: CadModel = {
+      id: 'l_test',
+      name: 'L-Bracket',
+      source: 'builtin',
+      partNames: ['L-Bracket'],
+      features: [feat],
+      bbox: feat.bbox,
+      center: [40, 45, 0],
+      diag: 120,
+    };
+    const tols: ToleranceSpec[] = [
+      { id: 'T1', targetId: 'F001', type: 'flatness', valueMm: 0.025, datums: [], active: true },
+    ];
+    const def = deformFaceMesh(feat, model, tols, DEFAULT_DEFORM, 80);
+    const assoc = computeAssociatedPlaneDatum('A', feat, model, tols, DEFAULT_DEFORM, 80);
+    expect(assoc).not.toBeNull();
+    expect(assoc!.contactPoints.length).toBe(3);
+
+    // Zero penetration on all vertices
+    for (let i = 0; i < def.positions.length; i += 3) {
+      const p: [number, number, number] = [def.positions[i], def.positions[i + 1], def.positions[i + 2]];
+      const signed = vDot(vSub(p, assoc!.origin), assoc!.normal);
+      expect(signed).toBeLessThanOrEqual(1e-3);
+    }
+    // Zero floating contact points: all 3 tripod peaks must touch the Prüfplatte
+    for (const cp of assoc!.contactPoints) {
+      const gap = Math.abs(vDot(vSub(cp, assoc!.origin), assoc!.normal));
+      expect(gap).toBeLessThan(1e-3);
+    }
+  });
 });
+
+function buildCylArcMesh(
+  radius: number,
+  z0: number,
+  z1: number,
+  angStart: number,
+  angEnd: number,
+  segs = 18,
+  isInternal = false,
+): FaceMeshData {
+  const pos: number[] = [];
+  const nrm: number[] = [];
+  const idx: number[] = [];
+  const sign = isInternal ? -1 : 1;
+  for (let i = 0; i <= segs; i++) {
+    const a = angStart + (i / segs) * (angEnd - angStart);
+    const ca = Math.cos(a);
+    const sa = Math.sin(a);
+    pos.push(radius * ca, radius * sa, z0);
+    nrm.push(sign * ca, sign * sa, 0);
+    pos.push(radius * ca, radius * sa, z1);
+    nrm.push(sign * ca, sign * sa, 0);
+  }
+  for (let i = 0; i < segs; i++) {
+    const b = i * 2;
+    idx.push(b, b + 2, b + 1, b + 1, b + 2, b + 3);
+  }
+  return {
+    positions: new Float32Array(pos),
+    normals: new Float32Array(nrm),
+    indices: new Uint32Array(idx),
+  };
+}
+
+describe('Real-World STEP Regression Tests (Fillets, Split Cylinders, 3D TTRS 6-DOF, ISO 1101)', () => {
+  it('demotes 90° edge fillets to non-selectable freeform and merges split 180° half-cylinders into one 360° bore', () => {
+    // 90° corner fillet (R=3.1mm, L=120mm) must NOT become a functional cylinder
+    const filletMesh = buildCylArcMesh(3.1, 0, 120, 0, Math.PI / 2, 12, false);
+    const standalone = classifyBrepFace('F001', 'Block', filletMesh);
+    expect(standalone.type).toBe('freeform');
+    expect(standalone.selectable).toBe(false);
+
+    // Two 180° split half-cylinders of the same bore must merge into ONE cylinder + ONE centerline
+    const half1 = classifyBrepFace('TMP1', 'Block', buildCylArcMesh(8, 0, 30, 0, Math.PI, 16, true), { allowSubArcs: true });
+    const half2 = classifyBrepFace('TMP2', 'Block', buildCylArcMesh(8, 0, 30, Math.PI, Math.PI * 2, 16, true), { allowSubArcs: true });
+    // Separate stepped bore at Z=[40..60] must stay distinct
+    const stepped = classifyBrepFace('TMP3', 'Block', buildCylArcMesh(8, 40, 60, 0, Math.PI * 2, 24, true), { allowSubArcs: true });
+    const filletSub = classifyBrepFace('TMP4', 'Block', filletMesh, { allowSubArcs: true });
+
+    const unified = mergeSplitCylindersAndFilterFillets([half1, half2, stepped, filletSub]);
+    const cyls = unified.filter((f) => f.type === 'cylinder');
+    const freeforms = unified.filter((f) => f.type === 'freeform');
+    expect(cyls.length).toBe(2);
+    expect(freeforms.length).toBe(1);
+
+    const axes = buildDerivedAxes(unified);
+    expect(axes.length).toBe(2);
+  });
+
+  it('locks all 6 DOFs for Plane + Primary Bore + Offset Parallel Bore, while keeping coaxial bore redundant', () => {
+    const mkFeat = (partial: Partial<CadFeature> & Pick<CadFeature, 'id' | 'type' | 'origin' | 'axis'>): CadFeature => ({
+      name: partial.id,
+      partName: 'Part',
+      derived: partial.type === 'axis',
+      parentId: null,
+      selectable: true,
+      radius: 8,
+      length: 30,
+      halfAngleDeg: null,
+      isInternal: true,
+      area: 500,
+      bbox: [0, 0, 0, 100, 100, 30],
+      axialMin: -15,
+      axialMax: 15,
+      mesh: null,
+      ...partial,
+    });
+
+    const planeA = mkFeat({ id: 'F001', type: 'plane', origin: [0, 0, 0], axis: [0, 0, 1] });
+    // Include realistic 0.08° OCCT mesh-fit tilt noise on boreB
+    const boreB = mkFeat({ id: 'A001', type: 'axis', origin: [0, 0, 15], axis: [0.0014, 0, 0.999999] });
+    const boreOffsetC = mkFeat({ id: 'A002', type: 'axis', origin: [50, 0, 15], axis: [0, 0, 1] });
+    const boreCoaxNoise = mkFeat({ id: 'A003', type: 'axis', origin: [0.02, -0.01, 45], axis: [0, 0, 1] });
+    const boreTarget = mkFeat({ id: 'A004', type: 'axis', origin: [25, 35, 15], axis: [0, 0, 1] });
+
+    const model: CadModel = {
+      id: 'plate_holes',
+      name: 'PlateWithHoles',
+      source: 'builtin',
+      partNames: ['Part'],
+      features: [planeA, boreB, boreOffsetC, boreCoaxNoise, boreTarget],
+      bbox: [-20, -20, 0, 80, 60, 60],
+      center: [30, 20, 30],
+      diag: 140,
+    };
+
+    // Plane A + single perpendicular Bore B (even with 0.08° tessellation wobble) => 5/6 DOF (Rz free!)
+    const drfAB = analyzeDrf(model, { A: 'F001', B: 'A001', C: null });
+    expect(drfAB.rank).toBe(5);
+    expect(drfAB.freeDofs).toContain('Rz');
+    expect(drfAB.warnings.length).toBe(0);
+
+    // Plane A + Bore B + Offset Parallel Bore C => full 6/6 DOF with zero warnings!
+    const drfFull = analyzeDrf(model, { A: 'F001', B: 'A001', C: 'A002' });
+    expect(drfFull.rank).toBe(6);
+    expect(drfFull.lockedDofs.sort()).toEqual(['Rx', 'Ry', 'Rz', 'Tx', 'Ty', 'Tz']);
+    expect(drfFull.warnings.length).toBe(0);
+
+    // pickBestDrfFor('position') picks full 3-datum DRF A|B|C
+    expect(pickBestDrfFor('position', 'A004', { A: 'F001', B: 'A001', C: 'A002' }, model)).toEqual(['A', 'B', 'C']);
+
+    // Plane A + Bore B + Coaxial Bore (with 0.02mm noise) => 5/6 DOF (Rz still free) + redundancy warning!
+    const drfCoax = analyzeDrf(model, { A: 'F001', B: 'A001', C: 'A003' });
+    expect(drfCoax.rank).toBe(5);
+    expect(drfCoax.freeDofs).toContain('Rz');
+    expect(drfCoax.warnings.length).toBeGreaterThan(0);
+  });
+
+  it('validates multi-datum coaxiality (A|B) and detects geometric parallelism/perpendicularity mismatches', () => {
+    const stift = createAufnahmestiftModel();
+    const datums: DatumMap = { A: 'F001', B: 'A002', C: null };
+
+    // Multi-datum coaxiality: A003 coaxial to B (A002) with primary perpendicular plane A (F001) => VALID!
+    const coaxAB: ToleranceSpec = {
+      id: 'T1',
+      targetId: 'A003',
+      type: 'coaxiality',
+      valueMm: 0.025,
+      datums: ['A', 'B'],
+      active: true,
+    };
+    const coaxIssues = validateTolerance(coaxAB, stift, datums, [coaxAB]);
+    expect(coaxIssues.filter((i) => i.severity === 'error').length).toBe(0);
+
+    // Parallelism of Z-plane F003 relative to Z-axis B (A002) is 90°, NOT parallel => ERROR!
+    const badPar: ToleranceSpec = {
+      id: 'T2',
+      targetId: 'F003',
+      type: 'parallelism',
+      valueMm: 0.02,
+      datums: ['B'],
+      active: true,
+    };
+    expect(validateTolerance(badPar, stift, datums, [badPar]).some((i) => i.severity === 'error')).toBe(true);
+
+    // Perpendicularity of Z-plane F003 relative to parallel Z-plane A (F001) => ERROR!
+    const badPerp: ToleranceSpec = {
+      id: 'T3',
+      targetId: 'F003',
+      type: 'perpendicularity',
+      valueMm: 0.02,
+      datums: ['A'],
+      active: true,
+    };
+    expect(validateTolerance(badPerp, stift, datums, [badPerp]).some((i) => i.severity === 'error')).toBe(true);
+  });
+
+  it('rejects corrupt/invalid STEP data with a clear German error message', async () => {
+    const garbage = new TextEncoder().encode('NOT A VALID STEP FILE');
+    await expect(loadStepBuffer(garbage, 'kaputt.step')).rejects.toThrow(/kaputt\.step/);
+  });
+});
+

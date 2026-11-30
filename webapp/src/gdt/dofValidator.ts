@@ -230,9 +230,25 @@ export function getToleranceCompatibility(
   return { allowed: false, reason: 'Toleranzart nicht unterstützt.', isForm: meta.isForm };
 }
 
-/** Build 6-DOF constraint Jacobian rows for a single datum feature in [Tx, Ty, Tz, Rx, Ry, Rz]. */
-function datumConstraintRows(feat: CadFeature): number[][] {
-  const n = feat.axis;
+/**
+ * Build 6-DOF screw-theory / TTRS constraint Jacobian rows for a datum feature
+ * in [Tx, Ty, Tz, Rx, Ry, Rz] relative to `refOrigin`, normalized by `charLen`.
+ * Including the lever moment (p × u) ensures offset parallel holes/pins/spheres
+ * accurately lock rotational DOFs (e.g. Rz in Plane-Hole-Hole 3-2-1 datum systems).
+ */
+function datumConstraintRows(
+  feat: CadFeature,
+  refOrigin: Vec3,
+  charLen: number,
+  effectiveAxis?: Vec3,
+): number[][] {
+  const n = effectiveAxis ?? feat.axis;
+  const invL = 1 / Math.max(1, charLen);
+  const p: Vec3 = [
+    (feat.origin[0] - refOrigin[0]) * invL,
+    (feat.origin[1] - refOrigin[1]) * invL,
+    (feat.origin[2] - refOrigin[2]) * invL,
+  ];
   const rows: number[][] = [];
   if (feat.type === 'plane') {
     // Locks translation along n, and rotation around any axis perpendicular to n
@@ -245,22 +261,44 @@ function datumConstraintRows(feat: CadFeature): number[][] {
     rows.push([0, 0, 0, u1[0], u1[1], u1[2]]);
     rows.push([0, 0, 0, u2[0], u2[1], u2[2]]);
   } else if (feat.type === 'cylinder' || feat.type === 'axis' || feat.type === 'cone') {
-    // Locks 2 translations perpendicular to axis + 2 rotations perpendicular to axis
+    // Locks 2 translations perpendicular to axis (coupled with rotation via p × u) + 2 tilt rotations
+    // Suppress tiny (<0.25mm) tessellation noise when coaxial with refOrigin so coaxial cylinders stay redundant for Rz
+    const rawRel = vSub(feat.origin, refOrigin);
+    const along = vDot(rawRel, n);
+    const perpRel: Vec3 = [
+      rawRel[0] - along * n[0],
+      rawRel[1] - along * n[1],
+      rawRel[2] - along * n[2],
+    ];
+    const pEff: Vec3 =
+      vNorm(perpRel) < 0.25
+        ? [along * n[0] * invL, along * n[1] * invL, along * n[2] * invL]
+        : p;
     const ref: Vec3 = Math.abs(n[0]) > 0.9 ? [0, 1, 0] : [1, 0, 0];
     const e1 = vCross(n, ref);
     const l1 = vNorm(e1) || 1;
     const u1: Vec3 = [e1[0] / l1, e1[1] / l1, e1[2] / l1];
     const u2 = vCross(n, u1);
-    rows.push([u1[0], u1[1], u1[2], 0, 0, 0]);
-    rows.push([u2[0], u2[1], u2[2], 0, 0, 0]);
+    const m1 = vCross(pEff, u1);
+    const m2 = vCross(pEff, u2);
+    rows.push([u1[0], u1[1], u1[2], m1[0], m1[1], m1[2]]);
+    rows.push([u2[0], u2[1], u2[2], m2[0], m2[1], m2[2]]);
     rows.push([0, 0, 0, u1[0], u1[1], u1[2]]);
     rows.push([0, 0, 0, u2[0], u2[1], u2[2]]);
     if (feat.type === 'cone') {
       // Cone also locks axial translation
-      rows.push([n[0], n[1], n[2], 0, 0, 0]);
+      const mn = vCross(pEff, n);
+      rows.push([n[0], n[1], n[2], mn[0], mn[1], mn[2]]);
     }
   } else if (feat.type === 'sphere') {
-    rows.push([1, 0, 0, 0, 0, 0], [0, 1, 0, 0, 0, 0], [0, 0, 1, 0, 0, 0]);
+    const mx = vCross(p, [1, 0, 0]);
+    const my = vCross(p, [0, 1, 0]);
+    const mz = vCross(p, [0, 0, 1]);
+    rows.push(
+      [1, 0, 0, mx[0], mx[1], mx[2]],
+      [0, 1, 0, my[0], my[1], my[2]],
+      [0, 0, 1, mz[0], mz[1], mz[2]],
+    );
   }
   return rows;
 }
@@ -270,20 +308,52 @@ export function analyzeDrf(model: CadModel, datums: DatumMap, activeLabels?: Dat
   const order: DatumLabel[] = activeLabels ?? (['A', 'B', 'C'] as DatumLabel[]).filter((l) => !!datums[l]);
   const basis: number[][] = [];
   const warnings: string[] = [];
-  const usedIds = new Set<string>();
+  const usedFeatures: CadFeature[] = [];
+  const usedAxes: Vec3[] = [];
 
+  // Place DRF reference origin on the first point/axis datum (if any) so its own translations
+  // remain decoupled from rotations, while secondary offset holes/spheres couple cleanly into Rz.
+  const orderedFeats: Array<{ lbl: DatumLabel; feat: CadFeature }> = [];
   for (const lbl of order) {
     const fid = datums[lbl];
     if (!fid) continue;
     const feat = model.features.find((f) => f.id === fid);
-    if (!feat) continue;
-    if (usedIds.has(fid)) {
-      warnings.push(`Bezug ${lbl} verweist doppelt auf ${fid}.`);
+    if (feat) orderedFeats.push({ lbl, feat });
+  }
+  const anchorFeat =
+    orderedFeats.find((x) => x.feat.type !== 'plane')?.feat
+    ?? orderedFeats[0]?.feat
+    ?? null;
+  const refOrigin: Vec3 = anchorFeat ? anchorFeat.origin : model.center;
+  const charLen = Math.max(10, model.diag);
+
+  // cos(1.5°) ≈ 0.999657 — suppresses tiny B-Rep tessellation axis noise (e.g. 0.05° on short bores)
+  // so a nominal Plane + perpendicular Cylinder stays 5/6 DOF until Datum C locks the final rotation.
+  const PARALLEL_SNAP_COS = 0.999657;
+
+  for (const { lbl, feat } of orderedFeats) {
+    const dup = usedFeatures.find(
+      (u) => u.id === feat.id || u.parentId === feat.id || feat.parentId === u.id,
+    );
+    if (dup) {
+      warnings.push(`Bezug ${lbl} verweist doppelt auf dasselbe Element (${dup.id}).`);
       continue;
     }
-    usedIds.add(fid);
+    usedFeatures.push(feat);
 
-    const rows = datumConstraintRows(feat);
+    let effAxis: Vec3 = feat.axis;
+    if (feat.type !== 'sphere') {
+      for (const prevAx of usedAxes) {
+        const d = vDot(effAxis, prevAx);
+        if (Math.abs(d) >= PARALLEL_SNAP_COS) {
+          effAxis = d >= 0 ? prevAx : [-prevAx[0], -prevAx[1], -prevAx[2]];
+          break;
+        }
+      }
+      usedAxes.push(effAxis);
+    }
+
+    const rows = datumConstraintRows(feat, refOrigin, charLen, effAxis);
     let added = 0;
     for (const r of rows) {
       const v = [...r];
@@ -294,7 +364,7 @@ export function analyzeDrf(model: CadModel, datums: DatumMap, activeLabels?: Dat
       }
       let norm2 = 0;
       for (let i = 0; i < 6; i++) norm2 += v[i] * v[i];
-      if (norm2 > 1e-6) {
+      if (norm2 > 1e-7) {
         const inv = 1 / Math.sqrt(norm2);
         basis.push(v.map((x) => x * inv));
         added++;
@@ -326,6 +396,18 @@ export function analyzeDrf(model: CadModel, datums: DatumMap, activeLabels?: Dat
   };
 }
 
+function isParallelPair(a: CadFeature, b: CadFeature): boolean {
+  if (a.type === 'plane' && b.type === 'plane') return Math.abs(vDot(a.axis, b.axis)) > 0.98;
+  if (a.type === 'plane' || b.type === 'plane') return Math.abs(vDot(a.axis, b.axis)) < 0.08;
+  return Math.abs(vDot(a.axis, b.axis)) > 0.98;
+}
+
+function isPerpendicularPair(a: CadFeature, b: CadFeature): boolean {
+  if (a.type === 'plane' && b.type === 'plane') return Math.abs(vDot(a.axis, b.axis)) < 0.08;
+  if (a.type === 'plane' || b.type === 'plane') return Math.abs(vDot(a.axis, b.axis)) > 0.98;
+  return Math.abs(vDot(a.axis, b.axis)) < 0.08;
+}
+
 /** Pick the smartest default datum reference sequence for a given tolerance & target. */
 export function pickBestDrfFor(
   tolType: ToleranceType,
@@ -354,24 +436,15 @@ export function pickBestDrfFor(
     return coax ? [coax.label] : [assigned[0].label];
   }
   if (tolType === 'parallelism') {
-    const par = assigned.find((a) => {
-      if (target.type === 'plane' && a.feat.type === 'plane') return Math.abs(vDot(target.axis, a.feat.axis)) > 0.98;
-      if (target.type === 'plane') return Math.abs(vDot(target.axis, a.feat.axis)) < 0.08;
-      if (a.feat.type === 'plane') return Math.abs(vDot(target.axis, a.feat.axis)) < 0.08;
-      return Math.abs(vDot(target.axis, a.feat.axis)) > 0.98;
-    });
+    const par = assigned.find((a) => isParallelPair(target, a.feat));
     return par ? [par.label] : [assigned[0].label];
   }
   if (tolType === 'perpendicularity') {
-    const perp = assigned.find((a) => {
-      if (target.type === 'plane' && a.feat.type === 'plane') return Math.abs(vDot(target.axis, a.feat.axis)) < 0.08;
-      if (target.type === 'plane' || a.feat.type === 'plane') return Math.abs(vDot(target.axis, a.feat.axis)) > 0.98;
-      return Math.abs(vDot(target.axis, a.feat.axis)) < 0.08;
-    });
+    const perp = assigned.find((a) => isPerpendicularPair(target, a.feat));
     return perp ? [perp.label] : [assigned[0].label];
   }
   if (tolType === 'position') {
-    return assigned.slice(0, 2).map((a) => a.label);
+    return assigned.slice(0, 3).map((a) => a.label);
   }
   return [assigned[0].label];
 }
@@ -409,6 +482,7 @@ export function validateTolerance(
     if (spec.datums.length === 0) {
       issues.push({ severity: 'error', message: `${meta.nameDe} erfordert mindestens ein Bezugselement (z. B. A).` });
     } else {
+      const resolvedDatums: Array<{ lbl: DatumLabel; feat: CadFeature }> = [];
       for (const lbl of spec.datums) {
         const dId = datums[lbl];
         if (!dId) {
@@ -422,12 +496,63 @@ export function validateTolerance(
             severity: 'error',
             message: `${feat.id} darf nicht auf sich selbst (${lbl} = ${dFeat.id}) bezogen werden.`,
           });
+          continue;
         }
-        if (spec.type === 'coaxiality' && !areFeaturesCoaxial(feat, dFeat)) {
-          issues.push({
-            severity: 'error',
-            message: `Koaxialität erfordert eine koaxiale Bezugsachse (${lbl} = ${dFeat.id} ist nicht koaxial zu ${feat.id}).`,
+        resolvedDatums.push({ lbl, feat: dFeat });
+      }
+
+      if (resolvedDatums.length > 0) {
+        if (spec.type === 'coaxiality') {
+          const hasCoax = resolvedDatums.some((d) => areFeaturesCoaxial(feat, d.feat));
+          if (!hasCoax) {
+            const list = resolvedDatums.map((d) => `${d.lbl}=${d.feat.id}`).join(', ');
+            issues.push({
+              severity: 'error',
+              message: `Koaxialität erfordert mindestens eine koaxiale Bezugsachse (${list} nicht koaxial zu ${feat.id}).`,
+            });
+          } else {
+            // Secondary/primary supporting plane perpendicular to the axis is valid (e.g. ◎ | A | B);
+            // flag only unrelated non-coaxial, non-perpendicular datums.
+            for (const d of resolvedDatums) {
+              if (areFeaturesCoaxial(feat, d.feat)) continue;
+              const isSupportingPerpPlane =
+                d.feat.type === 'plane' && Math.abs(vDot(feat.axis, d.feat.axis)) > 0.98;
+              if (!isSupportingPerpPlane) {
+                issues.push({
+                  severity: 'error',
+                  message: `Bezug ${d.lbl} (${d.feat.id}) ist weder koaxial noch rechtwinklige Stirnfläche zu ${feat.id}.`,
+                });
+              }
+            }
+          }
+        } else if (spec.type === 'parallelism') {
+          const hasParallel = resolvedDatums.some((d) => isParallelPair(feat, d.feat));
+          if (!hasParallel) {
+            issues.push({
+              severity: 'error',
+              message: `Parallelität (∥) erfordert einen parallelen Bezug – die gewählten Bezüge sind nicht parallel zu ${feat.id}.`,
+            });
+          }
+        } else if (spec.type === 'perpendicularity') {
+          const hasPerp = resolvedDatums.some((d) => isPerpendicularPair(feat, d.feat));
+          if (!hasPerp) {
+            issues.push({
+              severity: 'error',
+              message: `Rechtwinkligkeit (⊥) erfordert einen 90°-Bezug – die gewählten Bezüge stehen nicht rechtwinklig zu ${feat.id}.`,
+            });
+          }
+        } else if (spec.type === 'angularity' && feat.type !== 'cone') {
+          const hasOblique = resolvedDatums.some((d) => {
+            if (d.feat.type === 'cone') return true;
+            const c = Math.abs(vDot(feat.axis, d.feat.axis));
+            return c > 0.05 && c < 0.985;
           });
+          if (!hasOblique) {
+            issues.push({
+              severity: 'warning',
+              message: `Neigung (∠) wird auf 0°/90°-Bezüge angewendet – nach ISO 1101 sind dort ∥ oder ⊥ üblich.`,
+            });
+          }
         }
       }
     }

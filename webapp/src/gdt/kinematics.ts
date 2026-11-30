@@ -438,6 +438,33 @@ function pointIn2DTriangle(
   return u >= -1e-4 && v >= -1e-4 && u + v <= 1 + 1e-4;
 }
 
+/** Andrew's monotone chain 2D convex hull returning indices into `pts` in CCW order. */
+function convexHull2DIndices(pts: Array<{ u: number; v: number }>): number[] {
+  const n = pts.length;
+  if (n <= 2) return pts.map((_, i) => i);
+  const idx = pts.map((_, i) => i).sort((a, b) => pts[a].u - pts[b].u || pts[a].v - pts[b].v);
+  const cross = (o: number, a: number, b: number) =>
+    (pts[a].u - pts[o].u) * (pts[b].v - pts[o].v) - (pts[a].v - pts[o].v) * (pts[b].u - pts[o].u);
+  const lower: number[] = [];
+  for (const i of idx) {
+    while (lower.length >= 2 && cross(lower[lower.length - 2], lower[lower.length - 1], i) <= 1e-10) {
+      lower.pop();
+    }
+    lower.push(i);
+  }
+  const upper: number[] = [];
+  for (let k = idx.length - 1; k >= 0; k--) {
+    const i = idx[k];
+    while (upper.length >= 2 && cross(upper[upper.length - 2], upper[upper.length - 1], i) <= 1e-10) {
+      upper.pop();
+    }
+    upper.push(i);
+  }
+  lower.pop();
+  upper.pop();
+  return lower.concat(upper);
+}
+
 /**
  * DIN EN ISO 5459 Associated Datum Plane (Bezugs-Ersatzebene / Prüfplatte):
  * Finds the exact exterior 3-point tangent support plane touching the deformed datum plane
@@ -500,9 +527,10 @@ export function computeAssociatedPlaneDatum(
   }
 
   // Deduplicate coinciding (u, v) points keeping highest outward height h
+  const quantScale = Math.max(100, 10000 / R);
   const uvMap = new Map<string, { u: number; v: number; h: number; p: Vec3 }>();
   for (const pt of pts) {
-    const key = `${Math.round(pt.u * 100)},${Math.round(pt.v * 100)}`;
+    const key = `${Math.round(pt.u * quantScale)},${Math.round(pt.v * quantScale)}`;
     const prev = uvMap.get(key);
     if (!prev || pt.h > prev.h) uvMap.set(key, pt);
   }
@@ -514,69 +542,155 @@ export function computeAssociatedPlaneDatum(
     p3: { u: number; v: number; h: number },
   ): { a: number; b: number; c0: number; area2: number } | null => {
     const det = p1.u * (p2.v - p3.v) - p1.v * (p2.u - p3.u) + (p2.u * p3.v - p3.u * p2.v);
-    if (Math.abs(det) < 1e-7) return null;
+    if (Math.abs(det) < 1e-9) return null;
     const a = (p1.h * (p2.v - p3.v) + p2.h * (p3.v - p1.v) + p3.h * (p1.v - p2.v)) / det;
     const b = (p1.u * (p2.h - p3.h) + p2.u * (p3.h - p1.h) + p3.u * (p1.h - p2.h)) / det;
     const c0 = p1.h - a * p1.u - b * p1.v;
     return { a, b, c0, area2: Math.abs(det) };
   };
 
-  // Pick initial valid tripod enclosing (0, 0) along 3 well-separated azimuths (0°, 120°, 240°)
-  const initTripod = [0, 1, 2].map((k) => {
-    const ang = (k * 2 * Math.PI) / 3;
-    const dx = Math.cos(ang);
-    const dy = Math.sin(ang);
-    let bestIdx = 0;
-    let bestProj = -Infinity;
+  const evalMaxViol = (pl: { a: number; b: number; c0: number }): { idx: number; viol: number } => {
+    let worstIdx = -1;
+    let maxViol = 0;
     for (let i = 0; i < uniq.length; i++) {
-      const proj = uniq[i].u * dx + uniq[i].v * dy;
-      if (proj > bestProj) {
-        bestProj = proj;
-        bestIdx = i;
+      const pt = uniq[i];
+      const viol = pt.h - (pl.c0 + pl.a * pt.u + pl.b * pt.v);
+      if (viol > maxViol) {
+        maxViol = viol;
+        worstIdx = i;
       }
     }
-    return bestIdx;
-  });
+    return { idx: worstIdx, viol: maxViol };
+  };
 
-  // Exact 2D Dual Simplex Exchange: minimize H(0,0) = c0 subject to H(u_i, v_i) >= h_i for all i
-  let tripod: [number, number, number] = [initTripod[0], initTripod[1], initTripod[2]];
-  let plane = fitPlane3(uniq[tripod[0]], uniq[tripod[1]], uniq[tripod[2]]);
+  // Compute 2D convex hull to obtain a guaranteed strictly-interior reference point (uRef, vRef)
+  const hull = convexHull2DIndices(uniq);
+  let bestTripod: [number, number, number] | null = null;
+  let bestPlane: { a: number; b: number; c0: number; area2: number } | null = null;
+  let bestViol = Infinity;
 
-  if (plane) {
-    for (let iter = 0; iter < 50; iter++) {
-      let worstIdx = -1;
-      let maxViol = 1e-6;
-      for (let i = 0; i < uniq.length; i++) {
-        const pt = uniq[i];
-        const viol = pt.h - (plane.c0 + plane.a * pt.u + plane.b * pt.v);
-        if (viol > maxViol) {
-          maxViol = viol;
-          worstIdx = i;
+  if (hull.length >= 3) {
+    let uMean = 0;
+    let vMean = 0;
+    for (const hi of hull) {
+      uMean += uniq[hi].u;
+      vMean += uniq[hi].v;
+    }
+    uMean /= hull.length;
+    vMean /= hull.length;
+
+    const runDualSimplex = (uRef: number, vRef: number): boolean => {
+      // Fan-triangulate the convex hull from hull[0]: guaranteed to contain interior (uRef, vRef)
+      let tripod: [number, number, number] | null = null;
+      let plane: { a: number; b: number; c0: number; area2: number } | null = null;
+      for (let k = 1; k < hull.length - 1; k++) {
+        const i0 = hull[0];
+        const i1 = hull[k];
+        const i2 = hull[k + 1];
+        if (pointIn2DTriangle(uRef, vRef, uniq[i0].u, uniq[i0].v, uniq[i1].u, uniq[i1].v, uniq[i2].u, uniq[i2].v)) {
+          const fp = fitPlane3(uniq[i0], uniq[i1], uniq[i2]);
+          if (fp) {
+            tripod = [i0, i1, i2];
+            plane = fp;
+            break;
+          }
         }
       }
-      if (worstIdx < 0) break; // Exact optimal 3-point exterior tangent plane found!
+      if (!tripod || !plane) return false;
 
-      // Pivot worstIdx into the tripod while keeping (0, 0) strictly inside the triangle
-      let nextTripod: [number, number, number] | null = null;
-      let nextPlane: { a: number; b: number; c0: number; area2: number } | null = null;
-      for (let slot = 0; slot < 3; slot++) {
-        const cand: [number, number, number] = [tripod[0], tripod[1], tripod[2]];
-        cand[slot] = worstIdx;
-        if (cand[0] === cand[1] || cand[1] === cand[2] || cand[0] === cand[2]) continue;
-        const q1 = uniq[cand[0]];
-        const q2 = uniq[cand[1]];
-        const q3 = uniq[cand[2]];
-        if (!pointIn2DTriangle(0, 0, q1.u, q1.v, q2.u, q2.v, q3.u, q3.v)) continue;
-        const fp = fitPlane3(q1, q2, q3);
-        if (!fp) continue;
-        if (fp.c0 >= plane.c0 - 1e-9 && (!nextPlane || fp.c0 > nextPlane.c0)) {
-          nextTripod = cand;
-          nextPlane = fp;
+      const visited = new Set<string>();
+      const tripodKey = (t: [number, number, number]) => [...t].sort((x, y) => x - y).join(',');
+      visited.add(tripodKey(tripod));
+
+      for (let iter = 0; iter < 160; iter++) {
+        const { idx: worstIdx, viol: maxViol } = evalMaxViol(plane);
+        if (maxViol < bestViol) {
+          bestViol = maxViol;
+          bestTripod = tripod;
+          bestPlane = plane;
+        }
+        if (worstIdx < 0 || maxViol <= 1e-6) {
+          return true; // Exact 3-point exterior support plane found!
+        }
+
+        const curVal = plane.c0 + plane.a * uRef + plane.b * vRef;
+        let nextTripod: [number, number, number] | null = null;
+        let nextPlane: { a: number; b: number; c0: number; area2: number } | null = null;
+        let nextVal = -Infinity;
+
+        for (let slot = 0; slot < 3; slot++) {
+          const cand: [number, number, number] = [tripod[0], tripod[1], tripod[2]];
+          cand[slot] = worstIdx;
+          if (cand[0] === cand[1] || cand[1] === cand[2] || cand[0] === cand[2]) continue;
+          const key = tripodKey(cand);
+          if (visited.has(key)) continue;
+          const q1 = uniq[cand[0]];
+          const q2 = uniq[cand[1]];
+          const q3 = uniq[cand[2]];
+          if (!pointIn2DTriangle(uRef, vRef, q1.u, q1.v, q2.u, q2.v, q3.u, q3.v)) continue;
+          const fp = fitPlane3(q1, q2, q3);
+          if (!fp) continue;
+          const val = fp.c0 + fp.a * uRef + fp.b * vRef;
+          if (val >= curVal - 1e-7 && val > nextVal) {
+            nextVal = val;
+            nextTripod = cand;
+            nextPlane = fp;
+          }
+        }
+
+        if (!nextTripod || !nextPlane) break;
+        visited.add(tripodKey(nextTripod));
+        tripod = nextTripod;
+        plane = nextPlane;
+      }
+
+      const finalCheck = evalMaxViol(plane);
+      if (finalCheck.viol < bestViol) {
+        bestViol = finalCheck.viol;
+        bestTripod = tripod;
+        bestPlane = plane;
+      }
+      return finalCheck.viol <= 1e-5;
+    };
+
+    // Try exact interior reference + deterministic tiny perturbations to break collinear edge degeneracies
+    const offsets: Array<[number, number]> = [
+      [0, 0],
+      [1e-3 * R, 1.3e-3 * R],
+      [-1.1e-3 * R, 0.9e-3 * R],
+      [0.7e-3 * R, -1.4e-3 * R],
+    ];
+    for (const [du, dv] of offsets) {
+      if (runDualSimplex(uMean + du, vMean + dv)) break;
+    }
+
+    // Active-set fallback if numerical degeneracy left any residual violation > 1e-4
+    if (bestViol > 1e-4 && uniq.length >= 3) {
+      const candSet = new Set<number>(hull);
+      const byH = uniq.map((_, i) => i).sort((a, b) => uniq[b].h - uniq[a].h);
+      for (const idx of byH.slice(0, 18)) candSet.add(idx);
+      const cands = [...candSet].slice(0, 26);
+      let bestRefVal = Infinity;
+      for (let i = 0; i < cands.length; i++) {
+        for (let j = i + 1; j < cands.length; j++) {
+          for (let k = j + 1; k < cands.length; k++) {
+            const aI = cands[i], bI = cands[j], cI = cands[k];
+            const q1 = uniq[aI], q2 = uniq[bI], q3 = uniq[cI];
+            if (!pointIn2DTriangle(uMean, vMean, q1.u, q1.v, q2.u, q2.v, q3.u, q3.v)) continue;
+            const fp = fitPlane3(q1, q2, q3);
+            if (!fp) continue;
+            const refVal = fp.c0 + fp.a * uMean + fp.b * vMean;
+            if (refVal >= bestRefVal) continue;
+            const { viol } = evalMaxViol(fp);
+            if (viol <= 1e-4) {
+              bestRefVal = refVal;
+              bestViol = viol;
+              bestTripod = [aI, bI, cI];
+              bestPlane = fp;
+            }
+          }
         }
       }
-      if (!nextTripod || !nextPlane) break;
-      tripod = nextTripod;
-      plane = nextPlane;
     }
   }
 
@@ -585,10 +699,10 @@ export function computeAssociatedPlaneDatum(
   let c0 = maxH;
   let contactPoints: Vec3[] = [];
 
-  if (plane) {
-    a = plane.a;
-    b = plane.b;
-    c0 = plane.c0;
+  if (bestPlane && bestTripod) {
+    a = bestPlane.a;
+    b = bestPlane.b;
+    c0 = bestPlane.c0;
     // Guarantee zero numerical penetration across all original vertices
     let maxViol = 0;
     for (const pt of pts) {
@@ -596,10 +710,12 @@ export function computeAssociatedPlaneDatum(
       if (viol > maxViol) maxViol = viol;
     }
     if (maxViol > 0) c0 += maxViol;
-    contactPoints = [uniq[tripod[0]].p, uniq[tripod[1]].p, uniq[tripod[2]].p];
+    contactPoints = [uniq[bestTripod[0]].p, uniq[bestTripod[1]].p, uniq[bestTripod[2]].p];
   } else {
+    // Degenerate collinear fallback: flat horizontal support plane at maxH
     const sortedByH = [...pts].sort((x, y) => y.h - x.h);
-    contactPoints = sortedByH.slice(0, 3).map((x) => x.p);
+    const pTop = sortedByH[0]?.p ?? vAdd(feat.origin, vScale(n0, maxH));
+    contactPoints = [pTop, pTop, pTop];
   }
 
   let maxGap = 0;
@@ -612,7 +728,6 @@ export function computeAssociatedPlaneDatum(
   const assocNormal = vUnit(vSub(n0, vAdd(vScale(e1, a), vScale(e2, b))));
   const [ae1, ae2] = orthoBasis(assocNormal);
   const assocOrigin = vAdd(feat.origin, vScale(n0, c0));
-  const cosTilt = Math.min(1, Math.max(-1, vDot(assocNormal, n0)));
   const realTiltRad = Math.atan(Math.hypot(a, b) / Math.max(1e-6, visualScale));
 
   return {
@@ -625,7 +740,7 @@ export function computeAssociatedPlaneDatum(
     radius: R,
     contactPoints,
     maxGapMm: maxGap / Math.max(1e-6, visualScale),
-    tiltDeg: (realTiltRad * 180) / Math.PI || (Math.acos(cosTilt) * 180) / Math.PI,
+    tiltDeg: (realTiltRad * 180) / Math.PI,
   };
 }
 

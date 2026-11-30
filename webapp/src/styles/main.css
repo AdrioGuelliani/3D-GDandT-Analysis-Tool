@@ -19,6 +19,11 @@ body {
   -webkit-font-smoothing: antialiased;
 }
 
+.theme-switching,
+.theme-switching * {
+  transition: none !important;
+}
+
 button,
 input,
 select {
@@ -491,6 +496,26 @@ select {
 }
 
 /* ==================== FEATURE TREE ==================== */
+.tree-filter {
+  width: 100%;
+  height: 25px;
+  padding: 0 7px;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-sm);
+  background: var(--bg-input);
+  color: var(--text-primary);
+  font-size: 11px;
+}
+
+.tree-filter::placeholder {
+  color: var(--text-muted);
+}
+
+.tree-filter:focus {
+  outline: none;
+  border-color: var(--accent);
+}
+
 .tree-part-head {
   font-size: 10.5px;
   font-weight: 700;

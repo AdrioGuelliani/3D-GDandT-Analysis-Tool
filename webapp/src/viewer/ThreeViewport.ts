@@ -1,6 +1,6 @@
 import * as THREE from 'three';
 import type { CadFeature, CadModel, Vec3 } from '../cad/types';
-import { clamp, orthoBasis, vAdd, vScale } from '../cad/vec3';
+import { clamp, orthoBasis, vAdd, vDot, vScale, vSub } from '../cad/vec3';
 import { computeCombinedEnvelope } from '../gdt/combinedEnvelope';
 import {
   drawCanvasTolSymbol,
@@ -12,6 +12,7 @@ import {
   computeAllAssociatedDatums,
   deformFaceMesh,
   evaluateDeformedAxisPoint,
+  getFeatureLimits,
 } from '../gdt/kinematics';
 import type {
   AssociatedAxisDatum,
@@ -55,6 +56,71 @@ interface FaceRenderEntry {
   material: THREE.MeshStandardMaterial;
   edges: THREE.LineSegments | null;
   basePositions: Float32Array;
+  isDeformed: boolean;
+}
+
+interface Plane2DShape {
+  isCircular: boolean;
+  uMin: number;
+  uMax: number;
+  vMin: number;
+  vMax: number;
+  radius: number;
+}
+
+function computePlane2DShape(
+  feat: CadFeature | undefined,
+  origin: Vec3,
+  e1: Vec3,
+  e2: Vec3,
+  fallbackR: number,
+): Plane2DShape {
+  if (!feat?.mesh || feat.mesh.positions.length < 9) {
+    return {
+      isCircular: true,
+      uMin: -fallbackR,
+      uMax: fallbackR,
+      vMin: -fallbackR,
+      vMax: fallbackR,
+      radius: fallbackR,
+    };
+  }
+  const pos = feat.mesh.positions;
+  let uMin = Infinity,
+    uMax = -Infinity,
+    vMin = Infinity,
+    vMax = -Infinity;
+  let maxR = 0;
+  for (let i = 0; i < pos.length; i += 3) {
+    const rel: Vec3 = [pos[i] - origin[0], pos[i + 1] - origin[1], pos[i + 2] - origin[2]];
+    const u = vDot(rel, e1);
+    const v = vDot(rel, e2);
+    if (u < uMin) uMin = u;
+    if (u > uMax) uMax = u;
+    if (v < vMin) vMin = v;
+    if (v > vMax) vMax = v;
+    const r = Math.hypot(u, v);
+    if (r > maxR) maxR = r;
+  }
+  const w = Math.max(1e-3, uMax - uMin);
+  const h = Math.max(1e-3, vMax - vMin);
+  const aspect = Math.max(w, h) / Math.min(w, h);
+  const fillRatio = feat.area / (w * h);
+  // Circular/annular faces have near-1:1 aspect and area/bbox ratio near pi/4 (<= 0.84) with >= 16 vertices
+  const nVerts = pos.length / 3;
+  const isCircular =
+    nVerts >= 16
+    && aspect < 1.14
+    && fillRatio < 0.85
+    && fillRatio > 0.35;
+  return {
+    isCircular,
+    uMin,
+    uMax,
+    vMin,
+    vMax,
+    radius: Math.max(1, maxR || fallbackR),
+  };
 }
 
 const PART_BASE_COLORS_DARK = [0x9aa9bc, 0xb8c2ce, 0x8ea4b5, 0xa8b5a8];
@@ -332,6 +398,7 @@ export class ThreeViewport {
         material: mat,
         edges,
         basePositions,
+        isDeformed: false,
       });
     }
 
@@ -362,6 +429,8 @@ export class ThreeViewport {
     this.updateFaceColors();
     if (params.rebuildGeometry !== false) {
       this.rebuildDeformationAndOverlays();
+    } else {
+      this.updateCenterlineColors();
     }
   }
 
@@ -369,6 +438,7 @@ export class ThreeViewport {
     if (this.dropTargetId !== id) {
       this.dropTargetId = id;
       this.updateFaceColors();
+      this.updateCenterlineColors();
     }
   }
 
@@ -544,6 +614,112 @@ export class ThreeViewport {
     }
   }
 
+  private updateCenterlineColors(): void {
+    this.centerlineGroup.traverse((obj) => {
+      const fid = obj.userData?.featureId as string | undefined;
+      if (!fid) return;
+      const isDrop = fid === this.dropTargetId;
+      const isSel = fid === this.selectedId;
+      const isHov = fid === this.hoveredId;
+      const hex = isDrop ? 0x06b6d4 : isSel ? 0xf97316 : isHov ? 0x38bdf8 : 0xef4444;
+      if (obj instanceof THREE.Line) {
+        const mat = obj.material as THREE.LineDashedMaterial;
+        mat.color.setHex(hex);
+        mat.opacity = isSel || isHov || isDrop ? 1.0 : 0.92;
+      } else if (obj instanceof THREE.Mesh) {
+        const mat = obj.material as THREE.MeshBasicMaterial;
+        mat.color.setHex(hex);
+      }
+    });
+  }
+
+  private addPlaneZonePlate(
+    parent: THREE.Group,
+    feat: CadFeature | undefined,
+    origin: Vec3,
+    normal: Vec3,
+    fallbackR: number,
+    padRatio: number,
+    fillCol: THREE.Color,
+    edgeCol: THREE.Color,
+    fillOpacity: number,
+    renderOrderBase: number,
+  ): void {
+    const [e1, e2] = orthoBasis(normal);
+    const shape = computePlane2DShape(feat, origin, e1, e2, fallbackR);
+
+    if (shape.isCircular) {
+      const r = shape.radius * (1 + padRatio);
+      const q = new THREE.Quaternion().setFromUnitVectors(
+        new THREE.Vector3(0, 0, 1),
+        new THREE.Vector3(normal[0], normal[1], normal[2]).normalize(),
+      );
+      const disk = new THREE.Mesh(
+        new THREE.CircleGeometry(r, 48),
+        new THREE.MeshBasicMaterial({
+          color: fillCol,
+          transparent: true,
+          opacity: fillOpacity,
+          side: THREE.DoubleSide,
+          depthWrite: false,
+        }),
+      );
+      disk.position.set(origin[0], origin[1], origin[2]);
+      disk.quaternion.copy(q);
+      disk.renderOrder = renderOrderBase;
+      parent.add(disk);
+      this.addContourRing(parent, origin, normal, r, edgeCol, true);
+      return;
+    }
+
+    const w = Math.max(1, shape.uMax - shape.uMin);
+    const h = Math.max(1, shape.vMax - shape.vMin);
+    const pad = Math.max(0.8, Math.min(w, h) * padRatio);
+    const u0 = shape.uMin - pad;
+    const u1 = shape.uMax + pad;
+    const v0 = shape.vMin - pad;
+    const v1 = shape.vMax + pad;
+
+    const c0 = vAdd(origin, vAdd(vScale(e1, u0), vScale(e2, v0)));
+    const c1 = vAdd(origin, vAdd(vScale(e1, u1), vScale(e2, v0)));
+    const c2 = vAdd(origin, vAdd(vScale(e1, u1), vScale(e2, v1)));
+    const c3 = vAdd(origin, vAdd(vScale(e1, u0), vScale(e2, v1)));
+
+    const quadGeo = new THREE.BufferGeometry();
+    quadGeo.setAttribute(
+      'position',
+      new THREE.Float32BufferAttribute([...c0, ...c1, ...c2, ...c0, ...c2, ...c3], 3),
+    );
+    const quad = new THREE.Mesh(
+      quadGeo,
+      new THREE.MeshBasicMaterial({
+        color: fillCol,
+        transparent: true,
+        opacity: fillOpacity,
+        side: THREE.DoubleSide,
+        depthWrite: false,
+      }),
+    );
+    quad.renderOrder = renderOrderBase;
+    parent.add(quad);
+
+    const perim = [c0, c1, c2, c3, c0].map((p) => new THREE.Vector3(p[0], p[1], p[2]));
+    const dashRef = Math.max(0.8, Math.max(w, h) * 0.045);
+    const border = new THREE.Line(
+      new THREE.BufferGeometry().setFromPoints(perim),
+      new THREE.LineDashedMaterial({
+        color: edgeCol,
+        dashSize: dashRef,
+        gapSize: dashRef * 0.6,
+        transparent: true,
+        opacity: 0.88,
+      }),
+    );
+    border.computeLineDistances();
+    border.renderOrder = renderOrderBase + 1;
+    parent.add(border);
+  }
+
   private rebuildDeformationAndOverlays(): void {
     this.needsOverlayRebuild = false;
     if (!this.model || !this.deformState) return;
@@ -552,21 +728,27 @@ export class ThreeViewport {
     const visScale = state.ampScale;
     let maxUtil = 0;
 
-    // 1. Update live deformed face meshes
+    // 1. Update live deformed face meshes (skip untouched nominal faces for 60 FPS on complex STEP models)
     for (const entry of this.faceEntries) {
+      const lim = state.enabled ? getFeatureLimits(entry.feat, this.model, this.tolerances) : null;
+      const shouldDeform = !!lim?.hasAny;
+      if (!shouldDeform && !entry.isDeformed) continue;
+
       const posAttr = entry.geometry.getAttribute('position') as THREE.BufferAttribute;
-      if (state.enabled) {
+      if (shouldDeform) {
         const def = deformFaceMesh(entry.feat, this.model, this.tolerances, state, visScale);
         if (def.utilizationRatio > maxUtil) maxUtil = def.utilizationRatio;
         posAttr.array.set(def.positions);
+        entry.isDeformed = true;
       } else {
         posAttr.array.set(entry.basePositions);
+        entry.isDeformed = false;
       }
       posAttr.needsUpdate = true;
       entry.geometry.computeVertexNormals();
       entry.geometry.computeBoundingSphere();
 
-      // Update silhouette/feature edge segments when deformed
+      // Update silhouette/feature edge segments only when this face actually changed
       if (entry.edges) {
         entry.edges.geometry.dispose();
         entry.edges.geometry = new THREE.EdgesGeometry(entry.geometry, 22);
@@ -577,6 +759,7 @@ export class ThreeViewport {
     // 2. Rebuild derived centerlines (DIN ISO 128-24 red dash-dot)
     disposeGroup(this.centerlineGroup);
     if (state.showCenterlines) {
+      const markerGeo = new THREE.SphereGeometry(Math.max(0.35, this.model.diag * 0.0085), 10, 10);
       for (const feat of this.model.features) {
         if (!feat.derived || feat.type !== 'axis') continue;
         const len = Math.max(1, feat.axialMax - feat.axialMin);
@@ -605,26 +788,28 @@ export class ThreeViewport {
           gapSize: Math.max(0.6, len * 0.04),
           depthTest: false,
           transparent: true,
-          opacity: isSel || isHov ? 1.0 : 0.92,
+          opacity: isSel || isHov || isDrop ? 1.0 : 0.92,
         });
         const line = new THREE.Line(lineGeo, lineMat);
+        line.userData = { featureId: feat.id };
         line.computeLineDistances();
         line.renderOrder = 20;
         this.centerlineGroup.add(line);
 
         // End cross-markers for clear clickability
-        const markerGeo = new THREE.SphereGeometry(Math.max(0.35, this.model.diag * 0.0085), 10, 10);
         const markerMat = new THREE.MeshBasicMaterial({
-          color: isSel ? 0xf97316 : isHov ? 0x38bdf8 : 0xef4444,
+          color: isDrop ? 0x06b6d4 : isSel ? 0xf97316 : isHov ? 0x38bdf8 : 0xef4444,
           depthTest: false,
         });
         for (const endPt of [pts[0], pts[pts.length - 1]]) {
-          const dot = new THREE.Mesh(markerGeo, markerMat);
+          const dot = new THREE.Mesh(markerGeo.clone(), markerMat);
+          dot.userData = { featureId: feat.id };
           dot.position.copy(endPt);
           dot.renderOrder = 21;
           this.centerlineGroup.add(dot);
         }
       }
+      markerGeo.dispose();
     }
 
     // 3. Rebuild Individual 3D Tolerance Zones
@@ -638,51 +823,20 @@ export class ThreeViewport {
         const halfVisual = Math.max(0.15, 0.5 * tol.valueMm * visScale);
 
         if (feat.type === 'plane') {
-          const r = (feat.radius ?? 10) * 1.12;
           for (const sign of [-1, 1]) {
             const center = vAdd(feat.origin, vScale(feat.axis, sign * halfVisual));
-            const diskGeo = new THREE.CircleGeometry(r, 48);
-            const diskMat = new THREE.MeshBasicMaterial({
-              color: col,
-              transparent: true,
-              opacity: 0.14,
-              side: THREE.DoubleSide,
-              depthWrite: false,
-            });
-            const disk = new THREE.Mesh(diskGeo, diskMat);
-            const m = buildOrientationMatrix(feat.axis, center);
-            // CircleGeometry lies in XY plane (normal +Z); align +Z to `feat.axis`
-            const q = new THREE.Quaternion().setFromUnitVectors(
-              new THREE.Vector3(0, 0, 1),
-              new THREE.Vector3(feat.axis[0], feat.axis[1], feat.axis[2]).normalize(),
+            this.addPlaneZonePlate(
+              this.zoneGroup,
+              feat,
+              center,
+              feat.axis,
+              feat.radius ?? 10,
+              0.12,
+              col,
+              col,
+              0.14,
+              10,
             );
-            disk.position.set(center[0], center[1], center[2]);
-            disk.quaternion.copy(q);
-            disk.renderOrder = 10;
-            this.zoneGroup.add(disk);
-
-            // Crisp contour ring
-            const ringPts: THREE.Vector3[] = [];
-            const [e1, e2] = orthoBasis(feat.axis);
-            for (let i = 0; i <= 48; i++) {
-              const a = (i / 48) * Math.PI * 2;
-              const p = vAdd(center, vAdd(vScale(e1, r * Math.cos(a)), vScale(e2, r * Math.sin(a))));
-              ringPts.push(new THREE.Vector3(p[0], p[1], p[2]));
-            }
-            const ringLine = new THREE.Line(
-              new THREE.BufferGeometry().setFromPoints(ringPts),
-              new THREE.LineDashedMaterial({
-                color: col,
-                dashSize: Math.max(0.8, r * 0.12),
-                gapSize: Math.max(0.5, r * 0.07),
-                transparent: true,
-                opacity: 0.85,
-              }),
-            );
-            ringLine.computeLineDistances();
-            ringLine.renderOrder = 11;
-            this.zoneGroup.add(ringLine);
-            void m;
           }
         } else if (feat.type === 'cylinder' && tol.type === 'cylindricity') {
           const R = feat.radius ?? 10;
@@ -732,6 +886,67 @@ export class ThreeViewport {
 
           this.addContourRing(this.zoneGroup, vAdd(cyl.origin, vScale(cyl.axis, cyl.axialMin)), cyl.axis, zRad, col, false);
           this.addContourRing(this.zoneGroup, vAdd(cyl.origin, vScale(cyl.axis, cyl.axialMax)), cyl.axis, zRad, col, false);
+        } else if (feat.type === 'cone') {
+          // Conical frustum tolerance shells (offset normal to cone wall by ±halfVisual)
+          const len = Math.max(0.5, feat.axialMax - feat.axialMin);
+          const mid = vAdd(feat.origin, vScale(feat.axis, 0.5 * (feat.axialMin + feat.axialMax)));
+          const orient = buildOrientationMatrix(feat.axis, mid);
+          let rBotSum = 0, rBotCnt = 0, rTopSum = 0, rTopCnt = 0;
+          if (feat.mesh) {
+            const p = feat.mesh.positions;
+            const band = Math.max(0.15, len * 0.18);
+            for (let i = 0; i < p.length; i += 3) {
+              const rel: Vec3 = [p[i] - feat.origin[0], p[i + 1] - feat.origin[1], p[i + 2] - feat.origin[2]];
+              const s = vDot(rel, feat.axis);
+              const perp = vSub(rel, vScale(feat.axis, s));
+              const rr = Math.hypot(perp[0], perp[1], perp[2]);
+              if (s <= feat.axialMin + band) { rBotSum += rr; rBotCnt++; }
+              if (s >= feat.axialMax - band) { rTopSum += rr; rTopCnt++; }
+            }
+          }
+          const rBot = rBotCnt > 0 ? rBotSum / rBotCnt : (feat.radius ?? 10);
+          const rTop = rTopCnt > 0 ? rTopSum / rTopCnt : Math.max(0.5, (feat.radius ?? 10) * 0.65);
+          const cosA = Math.max(0.25, Math.cos(((feat.halfAngleDeg ?? 45) * Math.PI) / 180));
+          const radOff = Math.min(Math.max(rBot, rTop) * 0.35, halfVisual / cosA);
+
+          for (const sign of [-1, 1]) {
+            const rb = Math.max(0.2, rBot + sign * radOff);
+            const rt = Math.max(0.2, rTop + sign * radOff);
+            const coneGeo = new THREE.CylinderGeometry(rt, rb, len, 36, 1, true);
+            const coneMesh = new THREE.Mesh(
+              coneGeo,
+              new THREE.MeshBasicMaterial({
+                color: col,
+                transparent: true,
+                opacity: 0.14,
+                side: THREE.DoubleSide,
+                depthWrite: false,
+              }),
+            );
+            coneMesh.applyMatrix4(orient);
+            coneMesh.renderOrder = 11;
+            this.zoneGroup.add(coneMesh);
+            this.addContourRing(this.zoneGroup, vAdd(feat.origin, vScale(feat.axis, feat.axialMin)), feat.axis, rb, col, true);
+            this.addContourRing(this.zoneGroup, vAdd(feat.origin, vScale(feat.axis, feat.axialMax)), feat.axis, rt, col, true);
+          }
+        } else if (feat.type === 'sphere') {
+          // Spherical tolerance zone S⌀t centered on nominal sphere center
+          const zRad = Math.min((feat.radius ?? 8) * 0.85, Math.max(0.25, halfVisual));
+          const sphMesh = new THREE.Mesh(
+            new THREE.SphereGeometry(zRad, 24, 18),
+            new THREE.MeshBasicMaterial({
+              color: col,
+              transparent: true,
+              opacity: 0.22,
+              side: THREE.DoubleSide,
+              depthWrite: false,
+            }),
+          );
+          sphMesh.position.set(feat.origin[0], feat.origin[1], feat.origin[2]);
+          sphMesh.renderOrder = 12;
+          this.zoneGroup.add(sphMesh);
+          this.addContourRing(this.zoneGroup, feat.origin, [0, 0, 1], zRad, col, true);
+          this.addContourRing(this.zoneGroup, feat.origin, [1, 0, 0], zRad, col, true);
         }
       }
     }
@@ -752,28 +967,21 @@ export class ThreeViewport {
 
       if (!env.isAxisEnvelope) {
         const halfV = Math.max(0.22, env.maxHalfWidthMm * visScale);
-        const r = env.radius * 1.24;
-        const q = new THREE.Quaternion().setFromUnitVectors(
-          new THREE.Vector3(0, 0, 1),
-          new THREE.Vector3(env.nominalAxis[0], env.nominalAxis[1], env.nominalAxis[2]).normalize(),
-        );
+        const targetFeat = this.model.features.find((f) => f.id === env.targetId);
         for (const sign of [-1, 1]) {
           const center = vAdd(env.nominalOrigin, vScale(env.nominalAxis, sign * halfV));
-          const plate = new THREE.Mesh(
-            new THREE.CircleGeometry(r, 48),
-            new THREE.MeshBasicMaterial({
-              color: envFillCol,
-              transparent: true,
-              opacity: 0.13,
-              side: THREE.DoubleSide,
-              depthWrite: false,
-            }),
+          this.addPlaneZonePlate(
+            this.combinedGroup,
+            targetFeat,
+            center,
+            env.nominalAxis,
+            env.radius,
+            0.20,
+            envFillCol,
+            envEdgeCol,
+            0.13,
+            14,
           );
-          plate.position.set(center[0], center[1], center[2]);
-          plate.quaternion.copy(q);
-          plate.renderOrder = 14;
-          this.combinedGroup.add(plate);
-          this.addContourRing(this.combinedGroup, center, env.nominalAxis, r, envEdgeCol, true);
         }
       } else {
         // True 3D Conical Frustum Envelope showing datum-rocking flare!
@@ -817,12 +1025,23 @@ export class ThreeViewport {
       const peakCol = new THREE.Color(0xfbbf24);
 
       for (const ap of assoc.planes) {
-        const halfSize = ap.radius * 1.38;
-        // Build translucent emerald Prüfplatte centered at ap.origin with basis (ap.e1, ap.e2)
-        const c0 = vAdd(ap.origin, vAdd(vScale(ap.e1, -halfSize), vScale(ap.e2, -halfSize)));
-        const c1 = vAdd(ap.origin, vAdd(vScale(ap.e1, halfSize), vScale(ap.e2, -halfSize)));
-        const c2 = vAdd(ap.origin, vAdd(vScale(ap.e1, halfSize), vScale(ap.e2, halfSize)));
-        const c3 = vAdd(ap.origin, vAdd(vScale(ap.e1, -halfSize), vScale(ap.e2, halfSize)));
+        const datumFeat = this.model.features.find((f) => f.id === ap.featId);
+        const shape = computePlane2DShape(datumFeat, ap.origin, ap.e1, ap.e2, ap.radius);
+        const w = Math.max(2, shape.uMax - shape.uMin);
+        const h = Math.max(2, shape.vMax - shape.vMin);
+        const pad = shape.isCircular
+          ? ap.radius * 0.36
+          : Math.max(1.5, Math.min(w, h) * 0.16);
+        const u0 = shape.isCircular ? -ap.radius - pad : shape.uMin - pad;
+        const u1 = shape.isCircular ? ap.radius + pad : shape.uMax + pad;
+        const v0 = shape.isCircular ? -ap.radius - pad : shape.vMin - pad;
+        const v1 = shape.isCircular ? ap.radius + pad : shape.vMax + pad;
+
+        // Build translucent emerald Prüfplatte fitted to actual face extents in (ap.e1, ap.e2)
+        const c0 = vAdd(ap.origin, vAdd(vScale(ap.e1, u0), vScale(ap.e2, v0)));
+        const c1 = vAdd(ap.origin, vAdd(vScale(ap.e1, u1), vScale(ap.e2, v0)));
+        const c2 = vAdd(ap.origin, vAdd(vScale(ap.e1, u1), vScale(ap.e2, v1)));
+        const c3 = vAdd(ap.origin, vAdd(vScale(ap.e1, u0), vScale(ap.e2, v1)));
 
         const quadGeo = new THREE.BufferGeometry();
         quadGeo.setAttribute(
@@ -846,11 +1065,13 @@ export class ThreeViewport {
         const gridPts: THREE.Vector3[] = [];
         const gridN = 6;
         for (let i = 0; i <= gridN; i++) {
-          const t = -halfSize + (i / gridN) * (2 * halfSize);
-          const a0 = vAdd(ap.origin, vAdd(vScale(ap.e1, t), vScale(ap.e2, -halfSize)));
-          const a1 = vAdd(ap.origin, vAdd(vScale(ap.e1, t), vScale(ap.e2, halfSize)));
-          const b0 = vAdd(ap.origin, vAdd(vScale(ap.e1, -halfSize), vScale(ap.e2, t)));
-          const b1 = vAdd(ap.origin, vAdd(vScale(ap.e1, halfSize), vScale(ap.e2, t)));
+          const frac = i / gridN;
+          const u = u0 + frac * (u1 - u0);
+          const v = v0 + frac * (v1 - v0);
+          const a0 = vAdd(ap.origin, vAdd(vScale(ap.e1, u), vScale(ap.e2, v0)));
+          const a1 = vAdd(ap.origin, vAdd(vScale(ap.e1, u), vScale(ap.e2, v1)));
+          const b0 = vAdd(ap.origin, vAdd(vScale(ap.e1, u0), vScale(ap.e2, v)));
+          const b1 = vAdd(ap.origin, vAdd(vScale(ap.e1, u1), vScale(ap.e2, v)));
           gridPts.push(
             new THREE.Vector3(...a0),
             new THREE.Vector3(...a1),
@@ -869,11 +1090,12 @@ export class ThreeViewport {
         const dotGeo = new THREE.SphereGeometry(Math.max(0.55, this.model.diag * 0.013), 14, 14);
         const dotMat = new THREE.MeshBasicMaterial({ color: peakCol, depthTest: false });
         for (const cp of ap.contactPoints) {
-          const sph = new THREE.Mesh(dotGeo, dotMat);
+          const sph = new THREE.Mesh(dotGeo.clone(), dotMat);
           sph.position.set(cp[0], cp[1], cp[2]);
           sph.renderOrder = 25;
           this.assocDatumGroup.add(sph);
         }
+        dotGeo.dispose();
       }
 
       for (const aa of assoc.axes) {
@@ -1170,7 +1392,12 @@ export class ThreeViewport {
         const feat = this.model.features.find((f) => f.id === tol.targetId);
         if (!feat) continue;
         const meta = TOL_META[tol.type];
-        const dia = usesDiameterZone(tol.type, feat.type) ? '⌀' : '';
+        const dia =
+          feat.type === 'sphere' && tol.type === 'position'
+            ? 'S⌀'
+            : usesDiameterZone(tol.type, feat.type)
+              ? '⌀'
+              : '';
         const valStr = `${dia}${formatDinDecimal(tol.valueMm, 3)}`;
 
         let anchor3D: Vec3 = feat.origin;
@@ -1179,6 +1406,11 @@ export class ThreeViewport {
           anchor3D = vAdd(feat.origin, vScale(e1, (feat.radius ?? 10) * 0.72));
         } else if (feat.type === 'cylinder' || feat.type === 'axis') {
           anchor3D = vAdd(feat.origin, vScale(feat.axis, feat.axialMax * 0.55));
+        } else if (feat.type === 'cone') {
+          const [e1] = orthoBasis(feat.axis);
+          anchor3D = vAdd(feat.origin, vScale(e1, (feat.radius ?? 6) * 0.85));
+        } else if (feat.type === 'sphere') {
+          anchor3D = vAdd(feat.origin, [0, 0, (feat.radius ?? 4) * 0.7]);
         }
         const p2 = this.projectToScreen(anchor3D);
         if (!p2) continue;
@@ -1387,7 +1619,7 @@ export class ThreeViewport {
       if (topId !== this.hoveredId) {
         this.hoveredId = topId;
         this.updateFaceColors();
-        this.needsOverlayRebuild = true;
+        this.updateCenterlineColors();
         this.callbacks.onHover(topId);
       }
     });
@@ -1397,7 +1629,7 @@ export class ThreeViewport {
       if (this.hoveredId !== null) {
         this.hoveredId = null;
         this.updateFaceColors();
-        this.needsOverlayRebuild = true;
+        this.updateCenterlineColors();
         this.callbacks.onHover(null);
       }
     });

@@ -91,15 +91,51 @@ export function extractSubMesh(
   };
 }
 
+/** Compute the angular span (0..360°) of a cylindrical face mesh around its axis. */
+export function computeCylinderArcSpanDeg(
+  positions: Float32Array,
+  origin: Vec3,
+  axis: Vec3,
+): number {
+  const [e1, e2] = orthoBasis(axis);
+  const nVerts = positions.length / 3;
+  if (nVerts < 3) return 0;
+  const angs: number[] = [];
+  for (let i = 0; i < nVerts; i++) {
+    const rel: Vec3 = [
+      positions[i * 3] - origin[0],
+      positions[i * 3 + 1] - origin[1],
+      positions[i * 3 + 2] - origin[2],
+    ];
+    const u = vDot(rel, e1);
+    const v = vDot(rel, e2);
+    if (u * u + v * v > 1e-10) {
+      angs.push(Math.atan2(v, u));
+    }
+  }
+  if (angs.length < 3) return 0;
+  angs.sort((a, b) => a - b);
+  let maxGap = 0;
+  for (let i = 0; i < angs.length; i++) {
+    const next = i + 1 < angs.length ? angs[i + 1] : angs[0] + Math.PI * 2;
+    const gap = next - angs[i];
+    if (gap > maxGap) maxGap = gap;
+  }
+  return ((Math.PI * 2 - maxGap) * 180) / Math.PI;
+}
+
 /**
  * Analytically classify a single B-Rep face mesh into Plane, Cylinder, Cone, Sphere, or Freeform
  * using exact vertex positions + normals from OpenCascade-WASM (occt-import-js).
+ * Pass `allowSubArcs: true` when merging split B-Rep faces before filtering out <=100° edge fillets.
  */
 export function classifyBrepFace(
   id: string,
   partName: string,
   mesh: FaceMeshData,
+  options?: { allowSubArcs?: boolean },
 ): CadFeature {
+  const allowSubArcs = options?.allowSubArcs ?? false;
   const pos = mesh.positions;
   const nrm = mesh.normals;
   const idx = mesh.indices;
@@ -294,33 +330,27 @@ export function classifyBrepFace(
         const isInternal = signedR < 0;
         const length = zMax - zMin;
         let sqErr = 0;
-        const angs: number[] = [];
         for (let i = 0; i < nVerts; i++) {
           const du = uArr[i] - cu;
           const dv = vArr[i] - cv;
           const dr = Math.hypot(du, dv) - R;
           sqErr += dr * dr;
-          angs.push(Math.atan2(dv, du));
         }
         const rmsR = Math.sqrt(sqErr * invN);
-        // Estimate angular span to distinguish functional cylinders/holes from tiny blends
-        angs.sort((a, b) => a - b);
-        let maxGap = 0;
-        for (let i = 0; i < angs.length; i++) {
-          const next = i + 1 < angs.length ? angs[i + 1] : angs[0] + Math.PI * 2;
-          const gap = next - angs[i];
-          if (gap > maxGap) maxGap = gap;
-        }
-        const arcSpanDeg = ((Math.PI * 2 - maxGap) * 180) / Math.PI;
+        const zMid = 0.5 * (zMin + zMax);
+        const origin: Vec3 = vAdd(vAdd(vScale(e1, cu), vScale(e2, cv)), vScale(axis, zMid));
+        const arcSpanDeg = computeCylinderArcSpanDeg(pos, origin, axis);
 
+        // Standalone cylinders must span >= 105° to filter out 90° edge fillets/blends.
+        // During multi-face B-Rep import (`allowSubArcs`), >= 40° sub-arcs are temporarily kept
+        // so split 90°/180° cylinder faces can be merged first and genuine fillets demoted afterward.
+        const minArc = allowSubArcs ? 40 : 105;
         if (
           R > 0.4 &&
           length > 0.25 &&
           rmsR < Math.max(0.035, 0.006 * R) &&
-          (arcSpanDeg >= 100 || (R >= 1.2 && length >= 2.0))
+          arcSpanDeg >= minArc
         ) {
-          const zMid = 0.5 * (zMin + zMax);
-          const origin: Vec3 = vAdd(vAdd(vScale(e1, cu), vScale(e2, cv)), vScale(axis, zMid));
           const kindLbl = isInternal ? 'Bohrung' : 'Zylinder';
           return {
             id,
@@ -523,6 +553,150 @@ export function classifyBrepFace(
     axialMax: 0,
     mesh,
   };
+}
+
+function mergeFaceMeshes(meshes: FaceMeshData[]): FaceMeshData {
+  let totalPos = 0;
+  let totalIdx = 0;
+  for (const m of meshes) {
+    totalPos += m.positions.length;
+    totalIdx += m.indices.length;
+  }
+  const positions = new Float32Array(totalPos);
+  const normals = new Float32Array(totalPos);
+  const indices = new Uint32Array(totalIdx);
+  let pOff = 0;
+  let iOff = 0;
+  let vOff = 0;
+  for (const m of meshes) {
+    positions.set(m.positions, pOff);
+    normals.set(m.normals, pOff);
+    for (let k = 0; k < m.indices.length; k++) {
+      indices[iOff + k] = m.indices[k] + vOff;
+    }
+    vOff += m.positions.length / 3;
+    pOff += m.positions.length;
+    iOff += m.indices.length;
+  }
+  return { positions, normals, indices };
+}
+
+/**
+ * Merge co-cylindrical split B-Rep faces (e.g. 2x180° half-cylinders exported by OpenCascade/STEP)
+ * within the same solid into unified cylindrical features, then demote standalone <=100° edge fillets
+ * to non-selectable `freeform` blends.
+ */
+export function mergeSplitCylindersAndFilterFillets(solidFeatures: CadFeature[]): CadFeature[] {
+  const consumed = new Set<number>();
+  const merged: CadFeature[] = [];
+
+  for (let i = 0; i < solidFeatures.length; i++) {
+    if (consumed.has(i)) continue;
+    const base = solidFeatures[i];
+    if (base.type !== 'cylinder' || !base.mesh || base.radius === null || base.length === null) {
+      merged.push(base);
+      continue;
+    }
+
+    const group: CadFeature[] = [base];
+    const ax = base.axis;
+    const R = base.radius;
+    const baseZ0 = vDot(base.origin, ax) + base.axialMin;
+    const baseZ1 = vDot(base.origin, ax) + base.axialMax;
+    const radTol = Math.max(0.08, 0.01 * R);
+    const zTol = Math.max(0.25, 0.04 * base.length);
+
+    for (let j = i + 1; j < solidFeatures.length; j++) {
+      if (consumed.has(j)) continue;
+      const cand = solidFeatures[j];
+      if (
+        cand.type !== 'cylinder'
+        || !cand.mesh
+        || cand.radius === null
+        || cand.length === null
+        || cand.isInternal !== base.isInternal
+      ) {
+        continue;
+      }
+      if (Math.abs(cand.radius - R) > radTol) continue;
+      const dotAx = vDot(ax, cand.axis);
+      if (Math.abs(dotAx) < 0.9985) continue;
+
+      // Perpendicular axis-to-axis distance
+      const dp = vSub(cand.origin, base.origin);
+      const along = vDot(dp, ax);
+      const perp = Math.hypot(
+        dp[0] - along * ax[0],
+        dp[1] - along * ax[1],
+        dp[2] - along * ax[2],
+      );
+      if (perp > radTol) continue;
+
+      // Require matching axial interval so distinct stepped/spaced coaxial bores remain separate
+      const sign = dotAx >= 0 ? 1 : -1;
+      const cOriginZ = vDot(cand.origin, ax);
+      const candZ0 = Math.min(cOriginZ + sign * cand.axialMin, cOriginZ + sign * cand.axialMax);
+      const candZ1 = Math.max(cOriginZ + sign * cand.axialMin, cOriginZ + sign * cand.axialMax);
+      if (Math.abs(candZ0 - baseZ0) > zTol || Math.abs(candZ1 - baseZ1) > zTol) continue;
+
+      consumed.add(j);
+      group.push(cand);
+    }
+
+    let feat = base;
+    if (group.length > 1) {
+      const mergedMesh = mergeFaceMeshes(group.map((g) => g.mesh!));
+      const pos = mergedMesh.positions;
+      const bbox = computeMeshBBox(pos);
+      const totalArea = group.reduce((acc, g) => acc + g.area, 0);
+      const [e1, e2] = orthoBasis(ax);
+      let zMin = Infinity;
+      let zMax = -Infinity;
+      for (let k = 0; k < pos.length; k += 3) {
+        const z = pos[k] * ax[0] + pos[k + 1] * ax[1] + pos[k + 2] * ax[2];
+        if (z < zMin) zMin = z;
+        if (z > zMax) zMax = z;
+      }
+      const avgR = group.reduce((acc, g) => acc + (g.radius ?? R), 0) / group.length;
+      const cu = group.reduce((acc, g) => acc + vDot(g.origin, e1), 0) / group.length;
+      const cv = group.reduce((acc, g) => acc + vDot(g.origin, e2), 0) / group.length;
+      const zMid = 0.5 * (zMin + zMax);
+      const origin: Vec3 = vAdd(vAdd(vScale(e1, cu), vScale(e2, cv)), vScale(ax, zMid));
+      const length = Math.max(0.25, zMax - zMin);
+      feat = {
+        ...base,
+        origin,
+        axis: ax,
+        radius: avgR,
+        length,
+        area: totalArea,
+        bbox,
+        axialMin: zMin - zMid,
+        axialMax: zMax - zMid,
+        mesh: mergedMesh,
+      };
+    }
+
+    // Demote remaining standalone <=100° edge fillets/blends to non-selectable freeform
+    const mergedArcDeg = computeCylinderArcSpanDeg(feat.mesh!.positions, feat.origin, feat.axis);
+    if (mergedArcDeg < 105) {
+      merged.push({
+        ...feat,
+        type: 'freeform',
+        selectable: false,
+        radius: null,
+        length: null,
+        halfAngleDeg: null,
+        isInternal: false,
+        axialMin: 0,
+        axialMax: 0,
+      });
+    } else {
+      merged.push(feat);
+    }
+  }
+
+  return merged;
 }
 
 /** Generate ISO 17450 derived centerlines (A001, A002, ...) for all classified cylinders. */
