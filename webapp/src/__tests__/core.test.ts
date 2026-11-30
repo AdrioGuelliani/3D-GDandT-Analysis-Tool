@@ -14,6 +14,12 @@ import {
 import { loadStepBuffer, parseStepAsciiFallback } from '../cad/stepLoader';
 import type { CadFeature, CadModel, FaceMeshData } from '../cad/types';
 import { vDot, vSub } from '../cad/vec3';
+import {
+  computePartExplodeOffsets,
+  detectAssemblyMates,
+  pickDefaultAssemblyClosing,
+  runAssemblyChainSimulation,
+} from '../gdt/assemblyChain';
 import { computeCombinedEnvelope } from '../gdt/combinedEnvelope';
 import {
   analyzeDrf,
@@ -28,7 +34,7 @@ import {
   evaluateDeformedAxisPoint,
 } from '../gdt/kinematics';
 import { runSdtSimulation } from '../gdt/sdtSolver';
-import type { DatumMap, DeformState, ToleranceSpec } from '../gdt/types';
+import type { AssemblyMate, DatumMap, DeformState, ToleranceSpec } from '../gdt/types';
 
 const SAMPLE_DIR = resolve(__dirname, '../../../data/sample_models');
 
@@ -458,4 +464,142 @@ describe('Real-World STEP Regression Tests (Fillets, Split Cylinders, 3D TTRS 6-
     await expect(loadStepBuffer(garbage, 'kaputt.step')).rejects.toThrow(/kaputt\.step/);
   });
 });
+
+describe('Assembly Explosion, Automatic Mate Detection & Multi-Part Tolerance Chains', () => {
+  it('computes clean opposite explosion vectors along assembly axis for multi-part assemblies', () => {
+    const asm = createFlangeAssemblyModel();
+    const zero = computePartExplodeOffsets(asm, 0);
+    expect(zero.get(asm.partNames[0])).toEqual([0, 0, 0]);
+    expect(zero.get(asm.partNames[1])).toEqual([0, 0, 0]);
+
+    const full = computePartExplodeOffsets(asm, 1);
+    const offFlange = full.get(asm.partNames[0])!;
+    const offBushing = full.get(asm.partNames[1])!;
+    // Base flange sits below assembly center -> moves -Z; bushing sits above -> moves +Z
+    expect(offFlange[2]).toBeLessThan(-5);
+    expect(offBushing[2]).toBeGreaterThan(5);
+  });
+
+  it('auto-detects planar seat & coaxial fit on Flange+Bushing and propagates Abbe tilt + clearance in 3D SDT chain', () => {
+    const asm = createFlangeAssemblyModel();
+    const mates = detectAssemblyMates(asm);
+    expect(mates.some((m) => m.type === 'planar' && ((m.featAId === 'F003' && m.featBId === 'F005') || (m.featAId === 'F005' && m.featBId === 'F003')))).toBe(true);
+    expect(mates.some((m) => m.type === 'coaxial')).toBe(true);
+
+    const defClosing = pickDefaultAssemblyClosing(asm, mates, 0.12);
+    expect(defClosing).not.toBeNull();
+
+    const tols: ToleranceSpec[] = [
+      { id: 'T1', targetId: 'F001', type: 'flatness', valueMm: 0.015, datums: [], active: true },
+      { id: 'T2', targetId: 'F003', type: 'parallelism', valueMm: 0.02, datums: ['A'], active: true },
+      { id: 'T3', targetId: 'A005', type: 'coaxiality', valueMm: 0.03, datums: ['B'], active: true },
+    ];
+
+    const rep = runAssemblyChainSimulation(
+      asm,
+      tols,
+      mates,
+      { refFeatureId: 'F001', targetFeatureId: 'A005', direction: 'radial', functionalLimitMm: 0.12 },
+      4000,
+    );
+    expect(rep.valid).toBe(true);
+    expect(rep.pathParts.length).toBe(2);
+    expect(rep.contributors.some((c) => c.kind === 'tilt_abbe')).toBe(true);
+    expect(rep.contributors.some((c) => c.kind === 'clearance')).toBe(true);
+    expect(rep.worstCaseMm).toBeGreaterThan(rep.rssMm);
+    expect(rep.p997Mm).toBeLessThanOrEqual(rep.worstCaseMm + 1e-6);
+    expect(rep.bins.reduce((acc, b) => acc + b.count, 0)).toBe(4000);
+    expect(rep.cp).toBeGreaterThan(0);
+
+    // Increasing coaxial fit clearance must strictly increase Worst-Case and Monte-Carlo spread
+    const looseMates = mates.map((m) => (m.type === 'coaxial' ? { ...m, clearanceMm: 0.08 } : m));
+    const repLoose = runAssemblyChainSimulation(
+      asm,
+      tols,
+      looseMates,
+      { refFeatureId: 'F001', targetFeatureId: 'A005', direction: 'radial', functionalLimitMm: 0.12 },
+      4000,
+    );
+    expect(repLoose.worstCaseMm).toBeGreaterThan(rep.worstCaseMm + 0.04);
+    expect(repLoose.p997Mm).toBeGreaterThan(rep.p997Mm);
+
+    // Removing planar seat leaves unguided coaxial rocking play (Kippspiel)
+    const coaxOnly = mates.filter((m) => m.type === 'coaxial');
+    const repNoSeat = runAssemblyChainSimulation(
+      asm,
+      tols,
+      coaxOnly,
+      { refFeatureId: 'F001', targetFeatureId: 'A005', direction: 'radial', functionalLimitMm: 0.12 },
+      4000,
+    );
+    expect(repNoSeat.valid).toBe(true);
+    expect(repNoSeat.contributors.some((c) => c.label.includes('Kippspiel'))).toBe(true);
+
+    // Disconnected assembly returns valid: false with clear German message
+    const repBroken = runAssemblyChainSimulation(
+      asm,
+      tols,
+      [],
+      { refFeatureId: 'F001', targetFeatureId: 'A005', direction: 'radial', functionalLimitMm: 0.12 },
+    );
+    expect(repBroken.valid).toBe(false);
+    expect(repBroken.errorMessage).toMatch(/Fügekontakt-Pfad/);
+  });
+
+  it('solves 3-part multi-hop tolerance chains via BFS across planar and coaxial joints', () => {
+    const mk = (partial: Partial<CadFeature> & Pick<CadFeature, 'id' | 'partName' | 'type' | 'origin' | 'axis'>): CadFeature => ({
+      name: partial.id,
+      derived: partial.type === 'axis',
+      parentId: null,
+      selectable: true,
+      radius: 10,
+      length: 20,
+      halfAngleDeg: null,
+      isInternal: false,
+      area: 400,
+      bbox: [0, 0, 0, 20, 20, 20],
+      axialMin: -10,
+      axialMax: 10,
+      mesh: null,
+      ...partial,
+    });
+    const model: CadModel = {
+      id: 'three_part',
+      name: 'ThreePartAsm',
+      source: 'builtin',
+      partNames: ['Base', 'Bracket', 'Pin'],
+      features: [
+        mk({ id: 'F1', partName: 'Base', type: 'plane', origin: [0, 0, 0], axis: [0, 0, 1] }),
+        mk({ id: 'F2', partName: 'Base', type: 'plane', origin: [0, 0, 10], axis: [0, 0, 1] }),
+        mk({ id: 'F3', partName: 'Bracket', type: 'plane', origin: [0, 0, 10], axis: [0, 0, -1] }),
+        mk({ id: 'A1', partName: 'Bracket', type: 'axis', origin: [0, 0, 20], axis: [0, 0, 1], isInternal: true }),
+        mk({ id: 'A2', partName: 'Pin', type: 'axis', origin: [0, 0, 20], axis: [0, 0, 1], isInternal: false }),
+        mk({ id: 'A3', partName: 'Pin', type: 'axis', origin: [0, 0, 45], axis: [0, 0, 1], axialMin: -5, axialMax: 15 }),
+      ],
+      bbox: [-10, -10, 0, 10, 10, 60],
+      center: [0, 0, 30],
+      diag: 70,
+    };
+    const mates: AssemblyMate[] = [
+      { id: 'M1', type: 'planar', featAId: 'F2', featBId: 'F3', clearanceMm: 0.01, active: true },
+      { id: 'M2', type: 'coaxial', featAId: 'A1', featBId: 'A2', clearanceMm: 0.03, active: true },
+    ];
+    const tols: ToleranceSpec[] = [
+      { id: 'T1', targetId: 'F2', type: 'flatness', valueMm: 0.015, datums: [], active: true },
+      { id: 'T2', targetId: 'A3', type: 'coaxiality', valueMm: 0.02, datums: ['A'], active: true },
+    ];
+    const rep = runAssemblyChainSimulation(
+      model,
+      tols,
+      mates,
+      { refFeatureId: 'F1', targetFeatureId: 'A3', direction: 'radial', functionalLimitMm: 0.15 },
+      2000,
+    );
+    expect(rep.valid).toBe(true);
+    expect(rep.pathParts).toEqual(['Base', 'Bracket', 'Pin']);
+    expect(rep.usedMateIds).toEqual(['M1', 'M2']);
+    expect(rep.worstCaseMm).toBeGreaterThan(0.05);
+  });
+});
+
 

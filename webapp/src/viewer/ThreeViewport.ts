@@ -1,6 +1,7 @@
 import * as THREE from 'three';
 import type { CadFeature, CadModel, Vec3 } from '../cad/types';
 import { clamp, orthoBasis, vAdd, vDot, vScale, vSub } from '../cad/vec3';
+import { computePartExplodeOffsets, getPartColorNum } from '../gdt/assemblyChain';
 import { computeCombinedEnvelope } from '../gdt/combinedEnvelope';
 import {
   drawCanvasTolSymbol,
@@ -15,12 +16,16 @@ import {
   getFeatureLimits,
 } from '../gdt/kinematics';
 import type {
+  AssemblyChainReport,
+  AssemblyMate,
+  AssemblyViewState,
   AssociatedAxisDatum,
   AssociatedPlaneDatum,
   CombinedEnvelope,
   DatumLabel,
   DatumMap,
   DeformState,
+  PartDisplayMode,
   SdtReport,
   ToleranceSpec,
 } from '../gdt/types';
@@ -123,9 +128,6 @@ function computePlane2DShape(
   };
 }
 
-const PART_BASE_COLORS_DARK = [0x9aa9bc, 0xb8c2ce, 0x8ea4b5, 0xa8b5a8];
-const PART_BASE_COLORS_LIGHT = [0x8b9eb2, 0xa6b3c2, 0x7f97ab, 0x95a898];
-
 function disposeGroup(group: THREE.Group): void {
   while (group.children.length > 0) {
     const child = group.children[0];
@@ -175,6 +177,7 @@ export class ThreeViewport {
   private zoneGroup = new THREE.Group();
   private combinedGroup = new THREE.Group();
   private assocDatumGroup = new THREE.Group();
+  private mateGroup = new THREE.Group();
   private probeGroup = new THREE.Group();
 
   private faceEntries: FaceRenderEntry[] = [];
@@ -209,6 +212,15 @@ export class ThreeViewport {
   private dropTargetId: string | null = null;
   private activeEnvelopeTargetId: string | null = null;
   private sdtReport: SdtReport | null = null;
+  private assemblyView: AssemblyViewState = {
+    partModes: {},
+    colorByPart: true,
+    explodeFactor: 0,
+    showMates: true,
+  };
+  private assemblyMates: AssemblyMate[] = [];
+  private assemblyChainReport: AssemblyChainReport | null = null;
+  private partOffsets = new Map<string, Vec3>();
   private isLightTheme = false;
 
   // Cached computed overlays for HUD & status readout
@@ -286,6 +298,7 @@ export class ThreeViewport {
     this.scene.add(this.zoneGroup);
     this.scene.add(this.combinedGroup);
     this.scene.add(this.assocDatumGroup);
+    this.scene.add(this.mateGroup);
     this.scene.add(this.probeGroup);
 
     this.bindEvents();
@@ -348,12 +361,37 @@ export class ThreeViewport {
     this.updateCamera();
   }
 
+  private getPartMode(partName: string): PartDisplayMode {
+    return this.assemblyView.partModes[partName] ?? 'solid';
+  }
+
+  private getPartOffset(partName: string): Vec3 {
+    return this.partOffsets.get(partName) ?? [0, 0, 0];
+  }
+
+  private shiftPt(pt: Vec3, partName: string): Vec3 {
+    const o = this.partOffsets.get(partName);
+    if (!o || (o[0] === 0 && o[1] === 0 && o[2] === 0)) return pt;
+    return [pt[0] + o[0], pt[1] + o[1], pt[2] + o[2]];
+  }
+
+  private applyPartTransforms(): void {
+    if (!this.model) return;
+    this.partOffsets = computePartExplodeOffsets(this.model, this.assemblyView.explodeFactor);
+    for (const entry of this.faceEntries) {
+      const o = this.getPartOffset(entry.feat.partName);
+      entry.mesh.position.set(o[0], o[1], o[2]);
+      entry.mesh.updateMatrixWorld();
+    }
+  }
+
   public setModel(model: CadModel): void {
     this.model = model;
     this.faceEntries = [];
+    this.partOffsets.clear();
     disposeGroup(this.modelGroup);
 
-    const partPalette = this.isLightTheme ? PART_BASE_COLORS_LIGHT : PART_BASE_COLORS_DARK;
+    const useColors = this.assemblyView.colorByPart && model.partNames.length > 1;
     for (const feat of model.features) {
       if (feat.derived || !feat.mesh) continue;
       const geo = new THREE.BufferGeometry();
@@ -364,7 +402,7 @@ export class ThreeViewport {
 
       const partIdx = Math.max(0, model.partNames.indexOf(feat.partName));
       const baseColor = feat.selectable
-        ? partPalette[partIdx % partPalette.length]
+        ? getPartColorNum(partIdx, this.isLightTheme, useColors, model.partColors?.[feat.partName])
         : 0x64748b;
 
       const mat = new THREE.MeshStandardMaterial({
@@ -404,6 +442,7 @@ export class ThreeViewport {
 
     this.fitToModel(model, true);
     this.needsOverlayRebuild = true;
+    this.applyPartTransforms();
     this.updateFaceColors();
   }
 
@@ -415,6 +454,9 @@ export class ThreeViewport {
     dropTargetId?: string | null;
     activeEnvelopeTargetId?: string | null;
     sdtReport?: SdtReport | null;
+    assemblyView?: AssemblyViewState;
+    assemblyMates?: AssemblyMate[];
+    assemblyChainReport?: AssemblyChainReport | null;
     rebuildGeometry?: boolean;
   }): void {
     this.datums = params.datums;
@@ -426,6 +468,12 @@ export class ThreeViewport {
       this.activeEnvelopeTargetId = params.activeEnvelopeTargetId;
     }
     if (params.sdtReport !== undefined) this.sdtReport = params.sdtReport;
+    if (params.assemblyView !== undefined) this.assemblyView = params.assemblyView;
+    if (params.assemblyMates !== undefined) this.assemblyMates = params.assemblyMates;
+    if (params.assemblyChainReport !== undefined) {
+      this.assemblyChainReport = params.assemblyChainReport;
+    }
+    this.applyPartTransforms();
     this.updateFaceColors();
     if (params.rebuildGeometry !== false) {
       this.rebuildDeformationAndOverlays();
@@ -468,21 +516,26 @@ export class ThreeViewport {
     const cam = this.isOrtho ? this.orthoCam : this.perspCam;
     this.raycaster.setFromCamera(ndc, cam);
 
-    const meshes = this.faceEntries.map((e) => e.mesh);
-    const hitsRaw = this.raycaster.intersectObjects(meshes, false);
+    const visibleMeshes = this.faceEntries
+      .filter((e) => this.getPartMode(e.feat.partName) !== 'hidden')
+      .map((e) => e.mesh);
+    const hitsRaw = this.raycaster.intersectObjects(visibleMeshes, false);
 
-    const byId = new Map<string, HitCandidate>();
+    const byId = new Map<string, HitCandidate & { ghostBias: number }>();
     for (const h of hitsRaw) {
       const fid = h.object.userData.featureId as string | undefined;
       if (!fid || byId.has(fid)) continue;
       const feat = this.model.features.find((f) => f.id === fid);
       if (!feat || !feat.selectable) continue;
+      const isGhost = this.getPartMode(feat.partName) === 'ghost';
       byId.set(fid, {
         id: feat.id,
         name: feat.name,
         type: feat.type,
         distance: h.distance,
         derived: false,
+        // Solid faces win over translucent ghosted housings on direct click; Shift+Click still cycles through ghosts!
+        ghostBias: isGhost ? 1 : 0,
       });
     }
 
@@ -491,6 +544,7 @@ export class ThreeViewport {
       const visScale = this.deformState ? this.deformState.ampScale : 1;
       for (const feat of this.model.features) {
         if (!feat.derived || feat.type !== 'axis') continue;
+        if (this.getPartMode(feat.partName) === 'hidden') continue;
         const len = Math.max(1, feat.axialMax - feat.axialMin);
         const pad = len * 0.16;
         const s0 = feat.axialMin - pad;
@@ -501,10 +555,11 @@ export class ThreeViewport {
 
         for (let k = 0; k <= 12; k++) {
           const s = s0 + (k / 12) * (s1 - s0);
-          const pt =
+          const rawPt =
             this.deformState && this.deformState.enabled
               ? evaluateDeformedAxisPoint(feat, clamp(s, feat.axialMin, feat.axialMax), this.model, this.tolerances, this.deformState, visScale).point
               : vAdd(feat.origin, vScale(feat.axis, s));
+          const pt = this.shiftPt(rawPt, feat.partName);
           const p2 = this.projectToScreen(pt);
           if (!p2) {
             prev2D = null;
@@ -525,16 +580,17 @@ export class ThreeViewport {
             id: feat.id,
             name: feat.name,
             type: 'axis',
-            // Slightly bias centerline ahead when cursor sits directly on it
             distance: bestCamDist,
             derived: true,
+            ghostBias: this.getPartMode(feat.partName) === 'ghost' ? 1 : 0,
           });
         }
       }
     }
 
-    const sorted = [...byId.values()].sort((a, b) => a.distance - b.distance);
-    return sorted;
+    return [...byId.values()]
+      .sort((a, b) => a.ghostBias - b.ghostBias || a.distance - b.distance)
+      .map(({ ghostBias: _g, ...rest }) => rest);
   }
 
   private getActiveCamera(): THREE.Camera {
@@ -577,14 +633,24 @@ export class ThreeViewport {
 
   private updateFaceColors(): void {
     if (!this.model) return;
-    const partPalette = this.isLightTheme ? PART_BASE_COLORS_LIGHT : PART_BASE_COLORS_DARK;
+    const useColors = this.assemblyView.colorByPart && this.model.partNames.length > 1;
     const edgeColor = this.isLightTheme ? 0x334155 : 0x0f172a;
     const edgeOpacity = this.isLightTheme ? 0.55 : 0.72;
 
     for (const entry of this.faceEntries) {
       const id = entry.feat.id;
+      const mode = this.getPartMode(entry.feat.partName);
+      const isHidden = mode === 'hidden';
+      const isGhost = mode === 'ghost';
+
+      entry.mesh.visible = !isHidden;
+      if (entry.edges) entry.edges.visible = !isHidden;
+      if (isHidden) continue;
+
       const partIdx = Math.max(0, this.model.partNames.indexOf(entry.feat.partName));
-      let col = entry.feat.selectable ? partPalette[partIdx % partPalette.length] : 0x64748b;
+      let col = entry.feat.selectable
+        ? getPartColorNum(partIdx, this.isLightTheme, useColors, this.model.partColors?.[entry.feat.partName])
+        : 0x64748b;
       let emissive = 0x000000;
       let emissiveInt = 0;
 
@@ -606,10 +672,23 @@ export class ThreeViewport {
       entry.material.emissive.setHex(emissive);
       entry.material.emissiveIntensity = emissiveInt;
 
+      const wantTransparent = isGhost;
+      const wantOpacity = isGhost ? (id === this.selectedId ? 0.55 : 0.22) : 1.0;
+      if (
+        entry.material.transparent !== wantTransparent
+        || Math.abs(entry.material.opacity - wantOpacity) > 1e-3
+      ) {
+        entry.material.transparent = wantTransparent;
+        entry.material.opacity = wantOpacity;
+        entry.material.depthWrite = !isGhost;
+        entry.material.needsUpdate = true;
+      }
+      entry.mesh.renderOrder = isGhost ? 2 : 0;
+
       if (entry.edges) {
         const em = entry.edges.material as THREE.LineBasicMaterial;
         em.color.setHex(id === this.selectedId ? 0x7c2d12 : edgeColor);
-        em.opacity = id === this.selectedId ? 0.95 : edgeOpacity;
+        em.opacity = isGhost ? 0.26 : id === this.selectedId ? 0.95 : edgeOpacity;
       }
     }
   }
@@ -644,9 +723,11 @@ export class ThreeViewport {
     edgeCol: THREE.Color,
     fillOpacity: number,
     renderOrderBase: number,
+    partOffset: Vec3 = [0, 0, 0],
   ): void {
     const [e1, e2] = orthoBasis(normal);
     const shape = computePlane2DShape(feat, origin, e1, e2, fallbackR);
+    const drawOrigin = vAdd(origin, partOffset);
 
     if (shape.isCircular) {
       const r = shape.radius * (1 + padRatio);
@@ -664,11 +745,11 @@ export class ThreeViewport {
           depthWrite: false,
         }),
       );
-      disk.position.set(origin[0], origin[1], origin[2]);
+      disk.position.set(drawOrigin[0], drawOrigin[1], drawOrigin[2]);
       disk.quaternion.copy(q);
       disk.renderOrder = renderOrderBase;
       parent.add(disk);
-      this.addContourRing(parent, origin, normal, r, edgeCol, true);
+      this.addContourRing(parent, drawOrigin, normal, r, edgeCol, true);
       return;
     }
 
@@ -680,10 +761,10 @@ export class ThreeViewport {
     const v0 = shape.vMin - pad;
     const v1 = shape.vMax + pad;
 
-    const c0 = vAdd(origin, vAdd(vScale(e1, u0), vScale(e2, v0)));
-    const c1 = vAdd(origin, vAdd(vScale(e1, u1), vScale(e2, v0)));
-    const c2 = vAdd(origin, vAdd(vScale(e1, u1), vScale(e2, v1)));
-    const c3 = vAdd(origin, vAdd(vScale(e1, u0), vScale(e2, v1)));
+    const c0 = vAdd(drawOrigin, vAdd(vScale(e1, u0), vScale(e2, v0)));
+    const c1 = vAdd(drawOrigin, vAdd(vScale(e1, u1), vScale(e2, v0)));
+    const c2 = vAdd(drawOrigin, vAdd(vScale(e1, u1), vScale(e2, v1)));
+    const c3 = vAdd(drawOrigin, vAdd(vScale(e1, u0), vScale(e2, v1)));
 
     const quadGeo = new THREE.BufferGeometry();
     quadGeo.setAttribute(
@@ -762,6 +843,8 @@ export class ThreeViewport {
       const markerGeo = new THREE.SphereGeometry(Math.max(0.35, this.model.diag * 0.0085), 10, 10);
       for (const feat of this.model.features) {
         if (!feat.derived || feat.type !== 'axis') continue;
+        if (this.getPartMode(feat.partName) === 'hidden') continue;
+        const partOff = this.getPartOffset(feat.partName);
         const len = Math.max(1, feat.axialMax - feat.axialMin);
         const pad = len * 0.16;
         const isSel = feat.id === this.selectedId;
@@ -777,7 +860,7 @@ export class ThreeViewport {
             ? evaluateDeformedAxisPoint(feat, sClamped, this.model, this.tolerances, state, visScale).point
             : vAdd(feat.origin, vScale(feat.axis, sClamped));
           const extra = s - sClamped;
-          const p = extra !== 0 ? vAdd(res, vScale(feat.axis, extra)) : res;
+          const p = vAdd(extra !== 0 ? vAdd(res, vScale(feat.axis, extra)) : res, partOff);
           pts.push(new THREE.Vector3(p[0], p[1], p[2]));
         }
 
@@ -818,7 +901,8 @@ export class ThreeViewport {
       for (const tol of this.tolerances) {
         if (!tol.active) continue;
         const feat = this.model.features.find((f) => f.id === tol.targetId);
-        if (!feat) continue;
+        if (!feat || this.getPartMode(feat.partName) === 'hidden') continue;
+        const partOff = this.getPartOffset(feat.partName);
         const col = new THREE.Color(TOL_META[tol.type].color);
         const halfVisual = Math.max(0.15, 0.5 * tol.valueMm * visScale);
 
@@ -836,12 +920,13 @@ export class ThreeViewport {
               col,
               0.14,
               10,
+              partOff,
             );
           }
         } else if (feat.type === 'cylinder' && tol.type === 'cylindricity') {
           const R = feat.radius ?? 10;
           const len = Math.max(1, feat.axialMax - feat.axialMin);
-          const mid = vAdd(feat.origin, vScale(feat.axis, 0.5 * (feat.axialMin + feat.axialMax)));
+          const mid = vAdd(vAdd(feat.origin, vScale(feat.axis, 0.5 * (feat.axialMin + feat.axialMax))), partOff);
           const orient = buildOrientationMatrix(feat.axis, mid);
           for (const rr of [Math.max(0.4, R - halfVisual), R + halfVisual]) {
             const cGeo = new THREE.CylinderGeometry(rr, rr, len, 40, 1, true);
@@ -857,8 +942,8 @@ export class ThreeViewport {
             cMesh.renderOrder = 10;
             this.zoneGroup.add(cMesh);
 
-            this.addContourRing(this.zoneGroup, vAdd(feat.origin, vScale(feat.axis, feat.axialMin)), feat.axis, rr, col, true);
-            this.addContourRing(this.zoneGroup, vAdd(feat.origin, vScale(feat.axis, feat.axialMax)), feat.axis, rr, col, true);
+            this.addContourRing(this.zoneGroup, vAdd(vAdd(feat.origin, vScale(feat.axis, feat.axialMin)), partOff), feat.axis, rr, col, true);
+            this.addContourRing(this.zoneGroup, vAdd(vAdd(feat.origin, vScale(feat.axis, feat.axialMax)), partOff), feat.axis, rr, col, true);
           }
         } else if (feat.type === 'cylinder' || feat.type === 'axis') {
           // Cylindrical axis tolerance zone ⌀t
@@ -867,7 +952,7 @@ export class ThreeViewport {
               ? this.model.features.find((f) => f.id === feat.parentId) ?? feat
               : feat;
           const len = Math.max(1, cyl.axialMax - cyl.axialMin);
-          const mid = vAdd(cyl.origin, vScale(cyl.axis, 0.5 * (cyl.axialMin + cyl.axialMax)));
+          const mid = vAdd(vAdd(cyl.origin, vScale(cyl.axis, 0.5 * (cyl.axialMin + cyl.axialMax))), partOff);
           const orient = buildOrientationMatrix(cyl.axis, mid);
           const zRad = Math.min((cyl.radius ?? 10) * 0.85, Math.max(0.25, halfVisual));
 
@@ -884,12 +969,12 @@ export class ThreeViewport {
           cMesh.renderOrder = 12;
           this.zoneGroup.add(cMesh);
 
-          this.addContourRing(this.zoneGroup, vAdd(cyl.origin, vScale(cyl.axis, cyl.axialMin)), cyl.axis, zRad, col, false);
-          this.addContourRing(this.zoneGroup, vAdd(cyl.origin, vScale(cyl.axis, cyl.axialMax)), cyl.axis, zRad, col, false);
+          this.addContourRing(this.zoneGroup, vAdd(vAdd(cyl.origin, vScale(cyl.axis, cyl.axialMin)), partOff), cyl.axis, zRad, col, false);
+          this.addContourRing(this.zoneGroup, vAdd(vAdd(cyl.origin, vScale(cyl.axis, cyl.axialMax)), partOff), cyl.axis, zRad, col, false);
         } else if (feat.type === 'cone') {
           // Conical frustum tolerance shells (offset normal to cone wall by ±halfVisual)
           const len = Math.max(0.5, feat.axialMax - feat.axialMin);
-          const mid = vAdd(feat.origin, vScale(feat.axis, 0.5 * (feat.axialMin + feat.axialMax)));
+          const mid = vAdd(vAdd(feat.origin, vScale(feat.axis, 0.5 * (feat.axialMin + feat.axialMax))), partOff);
           const orient = buildOrientationMatrix(feat.axis, mid);
           let rBotSum = 0, rBotCnt = 0, rTopSum = 0, rTopCnt = 0;
           if (feat.mesh) {
@@ -926,12 +1011,13 @@ export class ThreeViewport {
             coneMesh.applyMatrix4(orient);
             coneMesh.renderOrder = 11;
             this.zoneGroup.add(coneMesh);
-            this.addContourRing(this.zoneGroup, vAdd(feat.origin, vScale(feat.axis, feat.axialMin)), feat.axis, rb, col, true);
-            this.addContourRing(this.zoneGroup, vAdd(feat.origin, vScale(feat.axis, feat.axialMax)), feat.axis, rt, col, true);
+            this.addContourRing(this.zoneGroup, vAdd(vAdd(feat.origin, vScale(feat.axis, feat.axialMin)), partOff), feat.axis, rb, col, true);
+            this.addContourRing(this.zoneGroup, vAdd(vAdd(feat.origin, vScale(feat.axis, feat.axialMax)), partOff), feat.axis, rt, col, true);
           }
         } else if (feat.type === 'sphere') {
           // Spherical tolerance zone S⌀t centered on nominal sphere center
           const zRad = Math.min((feat.radius ?? 8) * 0.85, Math.max(0.25, halfVisual));
+          const sOrig = vAdd(feat.origin, partOff);
           const sphMesh = new THREE.Mesh(
             new THREE.SphereGeometry(zRad, 24, 18),
             new THREE.MeshBasicMaterial({
@@ -942,11 +1028,11 @@ export class ThreeViewport {
               depthWrite: false,
             }),
           );
-          sphMesh.position.set(feat.origin[0], feat.origin[1], feat.origin[2]);
+          sphMesh.position.set(sOrig[0], sOrig[1], sOrig[2]);
           sphMesh.renderOrder = 12;
           this.zoneGroup.add(sphMesh);
-          this.addContourRing(this.zoneGroup, feat.origin, [0, 0, 1], zRad, col, true);
-          this.addContourRing(this.zoneGroup, feat.origin, [1, 0, 0], zRad, col, true);
+          this.addContourRing(this.zoneGroup, sOrig, [0, 0, 1], zRad, col, true);
+          this.addContourRing(this.zoneGroup, sOrig, [1, 0, 0], zRad, col, true);
         }
       }
     }
@@ -962,54 +1048,56 @@ export class ThreeViewport {
     );
     if (state.showCombinedZone && this.lastEnvelope && this.lastEnvelope.worstCaseMm > 0) {
       const env = this.lastEnvelope;
-      const envFillCol = new THREE.Color(0x2563eb);
-      const envEdgeCol = new THREE.Color(0x38bdf8);
+      const targetFeat = this.model.features.find((f) => f.id === env.targetId);
+      if (targetFeat && this.getPartMode(targetFeat.partName) !== 'hidden') {
+        const partOff = this.getPartOffset(targetFeat.partName);
+        const envFillCol = new THREE.Color(0x2563eb);
+        const envEdgeCol = new THREE.Color(0x38bdf8);
 
-      if (!env.isAxisEnvelope) {
-        const halfV = Math.max(0.22, env.maxHalfWidthMm * visScale);
-        const targetFeat = this.model.features.find((f) => f.id === env.targetId);
-        for (const sign of [-1, 1]) {
-          const center = vAdd(env.nominalOrigin, vScale(env.nominalAxis, sign * halfV));
-          this.addPlaneZonePlate(
-            this.combinedGroup,
-            targetFeat,
-            center,
-            env.nominalAxis,
-            env.radius,
-            0.20,
-            envFillCol,
-            envEdgeCol,
-            0.13,
-            14,
-          );
+        if (!env.isAxisEnvelope) {
+          const halfV = Math.max(0.22, env.maxHalfWidthMm * visScale);
+          for (const sign of [-1, 1]) {
+            const center = vAdd(env.nominalOrigin, vScale(env.nominalAxis, sign * halfV));
+            this.addPlaneZonePlate(
+              this.combinedGroup,
+              targetFeat,
+              center,
+              env.nominalAxis,
+              env.radius,
+              0.20,
+              envFillCol,
+              envEdgeCol,
+              0.13,
+              14,
+              partOff,
+            );
+          }
+        } else {
+          // True 3D Conical Frustum Envelope showing datum-rocking flare!
+          const len = Math.max(1, env.axialMax - env.axialMin);
+          const mid = vAdd(vAdd(env.nominalOrigin, vScale(env.nominalAxis, 0.5 * (env.axialMin + env.axialMax))), partOff);
+          const orient = buildOrientationMatrix(env.nominalAxis, mid);
+          const maxR = Math.max(2.5, env.radius * 0.92);
+          const rBase = Math.min(maxR, Math.max(0.32, env.baseHalfWidthMm * visScale));
+          const rTop = Math.min(maxR, Math.max(0.32, env.topHalfWidthMm * visScale));
+
+          const frustumGeo = new THREE.CylinderGeometry(rTop, rBase, len, 36, 1, true);
+          const frustumMat = new THREE.MeshBasicMaterial({
+            color: envFillCol,
+            transparent: true,
+            opacity: 0.17,
+            side: THREE.DoubleSide,
+            depthWrite: false,
+          });
+          const frustumMesh = new THREE.Mesh(frustumGeo, frustumMat);
+          frustumMesh.applyMatrix4(orient);
+          frustumMesh.renderOrder = 14;
+          this.combinedGroup.add(frustumMesh);
+
+          this.addContourRing(this.combinedGroup, vAdd(vAdd(env.nominalOrigin, vScale(env.nominalAxis, env.axialMin)), partOff), env.nominalAxis, rBase, envEdgeCol, true);
+          this.addContourRing(this.combinedGroup, vAdd(vAdd(env.nominalOrigin, vScale(env.nominalAxis, env.axialMax)), partOff), env.nominalAxis, rTop, envEdgeCol, true);
+          this.addContourRing(this.combinedGroup, mid, env.nominalAxis, 0.5 * (rBase + rTop), envEdgeCol, true);
         }
-      } else {
-        // True 3D Conical Frustum Envelope showing datum-rocking flare!
-        const len = Math.max(1, env.axialMax - env.axialMin);
-        const mid = vAdd(env.nominalOrigin, vScale(env.nominalAxis, 0.5 * (env.axialMin + env.axialMax)));
-        const orient = buildOrientationMatrix(env.nominalAxis, mid);
-        const maxR = Math.max(2.5, env.radius * 0.92);
-        const rBase = Math.min(maxR, Math.max(0.32, env.baseHalfWidthMm * visScale));
-        const rTop = Math.min(maxR, Math.max(0.32, env.topHalfWidthMm * visScale));
-
-        // CylinderGeometry(radiusTop, radiusBottom, height): +Y maps to +nominalAxis (axialMax), -Y maps to axialMin
-        const frustumGeo = new THREE.CylinderGeometry(rTop, rBase, len, 36, 1, true);
-        const frustumMat = new THREE.MeshBasicMaterial({
-          color: envFillCol,
-          transparent: true,
-          opacity: 0.17,
-          side: THREE.DoubleSide,
-          depthWrite: false,
-        });
-        const frustumMesh = new THREE.Mesh(frustumGeo, frustumMat);
-        frustumMesh.applyMatrix4(orient);
-        frustumMesh.renderOrder = 14;
-        this.combinedGroup.add(frustumMesh);
-
-        this.addContourRing(this.combinedGroup, vAdd(env.nominalOrigin, vScale(env.nominalAxis, env.axialMin)), env.nominalAxis, rBase, envEdgeCol, true);
-        this.addContourRing(this.combinedGroup, vAdd(env.nominalOrigin, vScale(env.nominalAxis, env.axialMax)), env.nominalAxis, rTop, envEdgeCol, true);
-        // Mid-height ring to emphasize conical flare
-        this.addContourRing(this.combinedGroup, mid, env.nominalAxis, 0.5 * (rBase + rTop), envEdgeCol, true);
       }
     }
 
@@ -1026,7 +1114,10 @@ export class ThreeViewport {
 
       for (const ap of assoc.planes) {
         const datumFeat = this.model.features.find((f) => f.id === ap.featId);
+        if (datumFeat && this.getPartMode(datumFeat.partName) === 'hidden') continue;
+        const partOff = datumFeat ? this.getPartOffset(datumFeat.partName) : ([0, 0, 0] as Vec3);
         const shape = computePlane2DShape(datumFeat, ap.origin, ap.e1, ap.e2, ap.radius);
+        const drawOrigin = vAdd(ap.origin, partOff);
         const w = Math.max(2, shape.uMax - shape.uMin);
         const h = Math.max(2, shape.vMax - shape.vMin);
         const pad = shape.isCircular
@@ -1037,11 +1128,10 @@ export class ThreeViewport {
         const v0 = shape.isCircular ? -ap.radius - pad : shape.vMin - pad;
         const v1 = shape.isCircular ? ap.radius + pad : shape.vMax + pad;
 
-        // Build translucent emerald Prüfplatte fitted to actual face extents in (ap.e1, ap.e2)
-        const c0 = vAdd(ap.origin, vAdd(vScale(ap.e1, u0), vScale(ap.e2, v0)));
-        const c1 = vAdd(ap.origin, vAdd(vScale(ap.e1, u1), vScale(ap.e2, v0)));
-        const c2 = vAdd(ap.origin, vAdd(vScale(ap.e1, u1), vScale(ap.e2, v1)));
-        const c3 = vAdd(ap.origin, vAdd(vScale(ap.e1, u0), vScale(ap.e2, v1)));
+        const c0 = vAdd(drawOrigin, vAdd(vScale(ap.e1, u0), vScale(ap.e2, v0)));
+        const c1 = vAdd(drawOrigin, vAdd(vScale(ap.e1, u1), vScale(ap.e2, v0)));
+        const c2 = vAdd(drawOrigin, vAdd(vScale(ap.e1, u1), vScale(ap.e2, v1)));
+        const c3 = vAdd(drawOrigin, vAdd(vScale(ap.e1, u0), vScale(ap.e2, v1)));
 
         const quadGeo = new THREE.BufferGeometry();
         quadGeo.setAttribute(
@@ -1061,17 +1151,16 @@ export class ThreeViewport {
         quadMesh.renderOrder = 15;
         this.assocDatumGroup.add(quadMesh);
 
-        // Precision measurement grid lines on the surface plate
         const gridPts: THREE.Vector3[] = [];
         const gridN = 6;
         for (let i = 0; i <= gridN; i++) {
           const frac = i / gridN;
           const u = u0 + frac * (u1 - u0);
           const v = v0 + frac * (v1 - v0);
-          const a0 = vAdd(ap.origin, vAdd(vScale(ap.e1, u), vScale(ap.e2, v0)));
-          const a1 = vAdd(ap.origin, vAdd(vScale(ap.e1, u), vScale(ap.e2, v1)));
-          const b0 = vAdd(ap.origin, vAdd(vScale(ap.e1, u0), vScale(ap.e2, v)));
-          const b1 = vAdd(ap.origin, vAdd(vScale(ap.e1, u1), vScale(ap.e2, v)));
+          const a0 = vAdd(drawOrigin, vAdd(vScale(ap.e1, u), vScale(ap.e2, v0)));
+          const a1 = vAdd(drawOrigin, vAdd(vScale(ap.e1, u), vScale(ap.e2, v1)));
+          const b0 = vAdd(drawOrigin, vAdd(vScale(ap.e1, u0), vScale(ap.e2, v)));
+          const b1 = vAdd(drawOrigin, vAdd(vScale(ap.e1, u1), vScale(ap.e2, v)));
           gridPts.push(
             new THREE.Vector3(...a0),
             new THREE.Vector3(...a1),
@@ -1090,8 +1179,9 @@ export class ThreeViewport {
         const dotGeo = new THREE.SphereGeometry(Math.max(0.55, this.model.diag * 0.013), 14, 14);
         const dotMat = new THREE.MeshBasicMaterial({ color: peakCol, depthTest: false });
         for (const cp of ap.contactPoints) {
+          const shiftedCp = vAdd(cp, partOff);
           const sph = new THREE.Mesh(dotGeo.clone(), dotMat);
-          sph.position.set(cp[0], cp[1], cp[2]);
+          sph.position.set(shiftedCp[0], shiftedCp[1], shiftedCp[2]);
           sph.renderOrder = 25;
           this.assocDatumGroup.add(sph);
         }
@@ -1099,10 +1189,14 @@ export class ThreeViewport {
       }
 
       for (const aa of assoc.axes) {
+        const datumFeat = this.model.features.find((f) => f.id === aa.featId);
+        if (datumFeat && this.getPartMode(datumFeat.partName) === 'hidden') continue;
+        const partOff = datumFeat ? this.getPartOffset(datumFeat.partName) : ([0, 0, 0] as Vec3);
+        const orig = vAdd(aa.origin, partOff);
         const len = Math.max(1, aa.axialMax - aa.axialMin);
         const pad = len * 0.22;
-        const p0 = vAdd(aa.origin, vScale(aa.axis, aa.axialMin - pad));
-        const p1 = vAdd(aa.origin, vScale(aa.axis, aa.axialMax + pad));
+        const p0 = vAdd(orig, vScale(aa.axis, aa.axialMin - pad));
+        const p1 = vAdd(orig, vScale(aa.axis, aa.axialMax + pad));
         const axisLine = new THREE.Line(
           new THREE.BufferGeometry().setFromPoints([
             new THREE.Vector3(...p0),
@@ -1113,20 +1207,104 @@ export class ThreeViewport {
         axisLine.renderOrder = 22;
         this.assocDatumGroup.add(axisLine);
 
-        // Circumscribed / inscribed reference cylinder rings
-        this.addContourRing(this.assocDatumGroup, vAdd(aa.origin, vScale(aa.axis, aa.axialMin)), aa.axis, aa.radius, gridCol, true);
-        this.addContourRing(this.assocDatumGroup, vAdd(aa.origin, vScale(aa.axis, aa.axialMax)), aa.axis, aa.radius, gridCol, true);
+        this.addContourRing(this.assocDatumGroup, vAdd(orig, vScale(aa.axis, aa.axialMin)), aa.axis, aa.radius, gridCol, true);
+        this.addContourRing(this.assocDatumGroup, vAdd(orig, vScale(aa.axis, aa.axialMax)), aa.axis, aa.radius, gridCol, true);
       }
     }
 
-    // 6. Functional SDT Probe Arrow
+    // 6. Assembly Mating Contacts & Explode-Lines + Tolerance Chain (⛓ Kontakte)
+    disposeGroup(this.mateGroup);
+    if (this.assemblyView.showMates && this.model.partNames.length > 1 && this.assemblyMates.length > 0) {
+      const usedSet = new Set(this.assemblyChainReport?.usedMateIds ?? []);
+      const markerGeo = new THREE.SphereGeometry(Math.max(0.5, this.model.diag * 0.011), 12, 12);
+
+      for (const m of this.assemblyMates) {
+        if (!m.active) continue;
+        const fA = this.model.features.find((f) => f.id === m.featAId);
+        const fB = this.model.features.find((f) => f.id === m.featBId);
+        if (!fA || !fB) continue;
+        if (this.getPartMode(fA.partName) === 'hidden' || this.getPartMode(fB.partName) === 'hidden') {
+          continue;
+        }
+        const pA = this.shiftPt(fA.origin, fA.partName);
+        const pB = this.shiftPt(fB.origin, fB.partName);
+        const inChain = usedSet.has(m.id);
+        const hex = m.type === 'planar' ? 0xf59e0b : m.type === 'coaxial' ? 0xa855f7 : 0x06b6d4;
+        const col = new THREE.Color(hex);
+
+        // Dashed mating link / explode guide line connecting the two mating features
+        const linkGeo = new THREE.BufferGeometry().setFromPoints([
+          new THREE.Vector3(...pA),
+          new THREE.Vector3(...pB),
+        ]);
+        const linkLine = new THREE.Line(
+          linkGeo,
+          new THREE.LineDashedMaterial({
+            color: col,
+            dashSize: Math.max(1.2, this.model.diag * 0.025),
+            gapSize: Math.max(0.7, this.model.diag * 0.014),
+            transparent: true,
+            opacity: inChain ? 0.96 : 0.62,
+            depthTest: false,
+          }),
+        );
+        linkLine.computeLineDistances();
+        linkLine.renderOrder = 23;
+        this.mateGroup.add(linkLine);
+
+        // Contact indicator spheres & rings
+        const dotMat = new THREE.MeshBasicMaterial({ color: col, depthTest: false });
+        for (const pt of [pA, pB]) {
+          const sph = new THREE.Mesh(markerGeo.clone(), dotMat);
+          sph.position.set(pt[0], pt[1], pt[2]);
+          sph.renderOrder = 24;
+          this.mateGroup.add(sph);
+        }
+
+        if (m.type === 'coaxial') {
+          const r = Math.min(fA.radius ?? 6, fB.radius ?? 6);
+          if (r > 0.5) {
+            this.addContourRing(this.mateGroup, pA, fA.axis, r, col, true);
+            this.addContourRing(this.mateGroup, pB, fB.axis, r, col, true);
+          }
+        }
+      }
+      markerGeo.dispose();
+
+      // Highlight the closing measurement arrow of the active multi-part tolerance chain
+      if (this.assemblyChainReport?.valid) {
+        const tgtFeat = this.model.features.find((f) => f.id === this.assemblyChainReport!.targetFeatureId);
+        if (tgtFeat && this.getPartMode(tgtFeat.partName) !== 'hidden') {
+          const orig = this.shiftPt(this.assemblyChainReport.probeOrigin, tgtFeat.partName);
+          const dir = new THREE.Vector3(...this.assemblyChainReport.probeDir).normalize();
+          const arrowLen = Math.max(3.5, this.model.diag * 0.13);
+          const arrow = new THREE.ArrowHelper(
+            dir,
+            new THREE.Vector3(...orig),
+            arrowLen,
+            0xf59e0b,
+            arrowLen * 0.28,
+            arrowLen * 0.16,
+          );
+          this.mateGroup.add(arrow);
+        }
+      }
+    }
+
+    // 7. Functional SDT Probe Arrow
     disposeGroup(this.probeGroup);
     if (state.showProbe && this.sdtReport) {
-      const dir = new THREE.Vector3(...this.sdtReport.probeDir).normalize();
-      const orig = new THREE.Vector3(...this.sdtReport.probeOrigin);
-      const arrowLen = Math.max(3, this.model.diag * 0.11);
-      const arrow = new THREE.ArrowHelper(dir, orig, arrowLen, 0x0ea5e9, arrowLen * 0.28, arrowLen * 0.16);
-      this.probeGroup.add(arrow);
+      const targetFeat = this.model.features.find((f) => f.id === this.sdtReport!.targetId);
+      if (!targetFeat || this.getPartMode(targetFeat.partName) !== 'hidden') {
+        const shiftedOrig = targetFeat
+          ? this.shiftPt(this.sdtReport.probeOrigin, targetFeat.partName)
+          : this.sdtReport.probeOrigin;
+        const dir = new THREE.Vector3(...this.sdtReport.probeDir).normalize();
+        const orig = new THREE.Vector3(...shiftedOrig);
+        const arrowLen = Math.max(3, this.model.diag * 0.11);
+        const arrow = new THREE.ArrowHelper(dir, orig, arrowLen, 0x0ea5e9, arrowLen * 0.28, arrowLen * 0.16);
+        this.probeGroup.add(arrow);
+      }
     }
   }
 
@@ -1191,6 +1369,9 @@ export class ThreeViewport {
     const nrm = new THREE.Vector3();
 
     for (const entry of this.faceEntries) {
+      const mode = this.getPartMode(entry.feat.partName);
+      if (mode === 'hidden') continue;
+      const partOff = this.getPartOffset(entry.feat.partName);
       const pos = entry.geometry.getAttribute('position') as THREE.BufferAttribute;
       const idx = entry.geometry.getIndex();
       if (!pos || !idx) continue;
@@ -1198,6 +1379,7 @@ export class ThreeViewport {
       const br = Math.round(baseCol.r * 255);
       const bg = Math.round(baseCol.g * 255);
       const bb = Math.round(baseCol.b * 255);
+      const alpha = mode === 'ghost' ? 0.24 : 1;
 
       const arr = idx.array;
       for (let i = 0; i < arr.length; i += 3) {
@@ -1211,9 +1393,9 @@ export class ThreeViewport {
         e2.subVectors(tmpC, tmpA);
         nrm.crossVectors(e1, e2).normalize();
 
-        const p0 = this.projectToScreen([tmpA.x, tmpA.y, tmpA.z]);
-        const p1 = this.projectToScreen([tmpB.x, tmpB.y, tmpB.z]);
-        const p2 = this.projectToScreen([tmpC.x, tmpC.y, tmpC.z]);
+        const p0 = this.projectToScreen([tmpA.x + partOff[0], tmpA.y + partOff[1], tmpA.z + partOff[2]]);
+        const p1 = this.projectToScreen([tmpB.x + partOff[0], tmpB.y + partOff[1], tmpB.z + partOff[2]]);
+        const p2 = this.projectToScreen([tmpC.x + partOff[0], tmpC.y + partOff[1], tmpC.z + partOff[2]]);
         if (!p0 || !p1 || !p2) continue;
 
         const ndl = Math.abs(nrm.dot(lightDir));
@@ -1224,7 +1406,7 @@ export class ThreeViewport {
         tris.push({
           x0: p0.x, y0: p0.y, x1: p1.x, y1: p1.y, x2: p2.x, y2: p2.y,
           depth: (p0.camD + p1.camD + p2.camD) / 3,
-          fill: `rgb(${r},${g},${b})`,
+          fill: alpha < 1 ? `rgba(${r},${g},${b},${alpha})` : `rgb(${r},${g},${b})`,
         });
       }
     }
@@ -1297,6 +1479,7 @@ export class ThreeViewport {
     drawOverlayGroup(this.assocDatumGroup, 1.3);
     drawOverlayGroup(this.zoneGroup, 1.35);
     drawOverlayGroup(this.combinedGroup, 1.6);
+    drawOverlayGroup(this.mateGroup, 1.7);
     drawOverlayGroup(this.centerlineGroup, 1.8);
     ctx.setLineDash([]);
     ctx.globalAlpha = 1;
@@ -1341,12 +1524,13 @@ export class ThreeViewport {
       const fid = this.datums[lbl];
       if (!fid) continue;
       const feat = this.model.features.find((f) => f.id === fid);
-      if (!feat) continue;
+      if (!feat || this.getPartMode(feat.partName) === 'hidden') continue;
 
-      const anchor3D =
+      const rawAnchor =
         feat.type === 'plane'
           ? vAdd(feat.origin, vScale(feat.axis, 0.2))
           : vAdd(feat.origin, vScale(feat.axis, feat.axialMin));
+      const anchor3D = this.shiftPt(rawAnchor, feat.partName);
       const p2 = this.projectToScreen(anchor3D);
       if (!p2) continue;
 
@@ -1390,7 +1574,7 @@ export class ThreeViewport {
       for (const tol of this.tolerances) {
         if (!tol.active) continue;
         const feat = this.model.features.find((f) => f.id === tol.targetId);
-        if (!feat) continue;
+        if (!feat || this.getPartMode(feat.partName) === 'hidden') continue;
         const meta = TOL_META[tol.type];
         const dia =
           feat.type === 'sphere' && tol.type === 'position'
@@ -1412,6 +1596,7 @@ export class ThreeViewport {
         } else if (feat.type === 'sphere') {
           anchor3D = vAdd(feat.origin, [0, 0, (feat.radius ?? 4) * 0.7]);
         }
+        anchor3D = this.shiftPt(anchor3D, feat.partName);
         const p2 = this.projectToScreen(anchor3D);
         if (!p2) continue;
 
@@ -1851,6 +2036,7 @@ export class ThreeViewport {
     disposeGroup(this.zoneGroup);
     disposeGroup(this.combinedGroup);
     disposeGroup(this.assocDatumGroup);
+    disposeGroup(this.mateGroup);
     disposeGroup(this.probeGroup);
     if (this.renderer) {
       this.renderer.dispose();

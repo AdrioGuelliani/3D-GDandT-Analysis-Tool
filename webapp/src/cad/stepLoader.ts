@@ -92,6 +92,7 @@ function formatFeatureNameWithId(id: string, feat: CadFeature): string {
 function buildModelFromOcctResult(
   res: { meshes: Array<{
     name?: string;
+    color?: [number, number, number] | number[] | null;
     attributes: {
       position: { array: Float32Array | number[] };
       normal?: { array: Float32Array | number[] };
@@ -104,6 +105,7 @@ function buildModelFromOcctResult(
   const integral: CadFeature[] = [];
   let faceNum = 1;
   const partNames: string[] = [];
+  const rawPartColors: Record<string, number> = {};
 
   // Count occurrences of raw mesh names so repeated assembly instances (e.g. 3× nut) stay distinct
   const baseNames = res.meshes.map((mesh, meshIdx) => {
@@ -125,6 +127,21 @@ function buildModelFromOcctResult(
     seenNameCounts.set(baseName, instIdx);
     const partName = totalForName > 1 ? `${baseName} #${instIdx}` : baseName;
     if (!partNames.includes(partName)) partNames.push(partName);
+
+    if (Array.isArray(mesh.color) && mesh.color.length >= 3) {
+      const [cr, cg, cb] = mesh.color;
+      if (Number.isFinite(cr) && Number.isFinite(cg) && Number.isFinite(cb)) {
+        const scale = cr <= 1 && cg <= 1 && cb <= 1 ? 255 : 1;
+        const r = Math.max(0, Math.min(255, Math.round(cr * scale)));
+        const g = Math.max(0, Math.min(255, Math.round(cg * scale)));
+        const b = Math.max(0, Math.min(255, Math.round(cb * scale)));
+        // Skip near-black or near-white unstyled defaults
+        const lum = 0.299 * r + 0.587 * g + 0.114 * b;
+        if (lum > 36 && lum < 238) {
+          rawPartColors[partName] = (r << 16) | (g << 8) | b;
+        }
+      }
+    }
 
     const posArr = mesh.attributes.position.array;
     const normArr = mesh.attributes.normal?.array;
@@ -152,6 +169,10 @@ function buildModelFromOcctResult(
     }
   });
 
+  // Only adopt native STEP colors when the assembly actually carries >= 2 distinct colors
+  const distinctCols = new Set(Object.values(rawPartColors));
+  const partColors = distinctCols.size >= 2 ? rawPartColors : undefined;
+
   const axes = buildDerivedAxes(integral);
   const features = [...integral, ...axes];
   const { bbox, center, diag } = computeModelBounds(features);
@@ -160,6 +181,7 @@ function buildModelFromOcctResult(
     name: fileName,
     source: 'step-wasm',
     partNames: partNames.length ? partNames : [fileName],
+    partColors,
     features,
     bbox,
     center,

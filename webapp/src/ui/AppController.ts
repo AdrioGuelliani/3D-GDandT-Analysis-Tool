@@ -1,6 +1,14 @@
 import { BUILTIN_MODELS } from '../cad/sampleModels';
 import { loadStepBuffer } from '../cad/stepLoader';
 import type { CadFeature, CadModel } from '../cad/types';
+import {
+  detectAssemblyMates,
+  getPartColorNum,
+  hexNumToCss,
+  ISO_FIT_PRESETS,
+  pickDefaultAssemblyClosing,
+  runAssemblyChainSimulation,
+} from '../gdt/assemblyChain';
 import { computeCombinedEnvelope } from '../gdt/combinedEnvelope';
 import {
   formatDinDecimal,
@@ -20,9 +28,17 @@ import {
 } from '../gdt/dofValidator';
 import { runSdtSimulation } from '../gdt/sdtSolver';
 import type {
+  AssemblyChainReport,
+  AssemblyClosingSpec,
+  AssemblyMate,
+  AssemblyViewState,
+  ClosingDirection,
   DatumLabel,
   DatumMap,
   DeformState,
+  MateType,
+  PartDisplayMode,
+  SdtHistogramBin,
   SdtReport,
   ToleranceSpec,
   ToleranceType,
@@ -52,6 +68,20 @@ export class AppController {
   private envelopeTargetOverride: string | null = null;
   private functionalLimitMm = 0.1;
   private sdtReport: SdtReport | null = null;
+
+  // Assembly view & multi-part tolerance chain state
+  private assemblyView: AssemblyViewState = {
+    partModes: {},
+    colorByPart: true,
+    explodeFactor: 0,
+    showMates: true,
+  };
+  private assemblyMates: AssemblyMate[] = [];
+  private nextMateId = 1;
+  private assemblyClosing: AssemblyClosingSpec | null = null;
+  private assemblyChainReport: AssemblyChainReport | null = null;
+  private sdtTab: 'single' | 'chain' = 'single';
+  private showAddMateForm = false;
 
   // Deformation & overlay state
   private deform: DeformState = {
@@ -100,6 +130,7 @@ export class AppController {
 
     this.populateModelSelect();
     this.bindToolbar();
+    this.bindAssemblyControls();
     this.bindPlaybackBar();
     this.bindEditor();
     this.bindDockablePanels();
@@ -150,8 +181,19 @@ export class AppController {
     this.nextTolId = 1;
     this.envelopeTargetOverride = null;
     this.treeFilterQuery = '';
+    this.showAddMateForm = false;
     const filterInp = document.getElementById('tree-filter') as HTMLInputElement | null;
     if (filterInp) filterInp.value = '';
+
+    // Reset assembly display & explosion state
+    const isAssembly = model.partNames.length > 1;
+    this.assemblyView = {
+      partModes: {},
+      colorByPart: true,
+      explodeFactor: 0,
+      showMates: true,
+    };
+    this.syncAssemblyToolbarUi();
 
     if (presetKey) {
       this.populateModelSelect();
@@ -193,9 +235,54 @@ export class AppController {
       this.selectedId = (planes[1] ?? firstSel)?.id ?? null;
     }
 
+    // Auto-detect mating contacts & default closing chain on multi-part assemblies
+    if (isAssembly) {
+      this.assemblyMates = detectAssemblyMates(model);
+      this.nextMateId = this.assemblyMates.length + 1;
+      if (presetKey === 'flansch_baugruppe') {
+        this.assemblyClosing = {
+          refFeatureId: 'F001',
+          targetFeatureId: 'A005',
+          direction: 'radial',
+          functionalLimitMm: this.functionalLimitMm,
+        };
+      } else {
+        this.assemblyClosing = pickDefaultAssemblyClosing(
+          model,
+          this.assemblyMates,
+          this.functionalLimitMm,
+        );
+      }
+      this.sdtTab = 'chain';
+    } else {
+      this.assemblyMates = [];
+      this.nextMateId = 1;
+      this.assemblyClosing = null;
+      this.assemblyChainReport = null;
+      this.sdtTab = 'single';
+    }
+
     this.viewport.setModel(model);
     this.syncEditorToSelection();
     this.refreshAll(true);
+    this.handleViewportHover(null);
+  }
+
+  private syncAssemblyToolbarUi(): void {
+    const isAssembly = this.model.partNames.length > 1;
+    const bar = document.getElementById('assembly-bar');
+    if (bar) bar.style.display = isAssembly ? 'flex' : 'none';
+    const togMates = document.getElementById('tog-mates') as HTMLButtonElement | null;
+    if (togMates) {
+      togMates.style.display = isAssembly ? '' : 'none';
+      togMates.classList.toggle('active', this.assemblyView.showMates);
+    }
+    const slExp = document.getElementById('sl-explode') as HTMLInputElement | null;
+    const valExp = document.getElementById('val-explode');
+    if (slExp) slExp.value = this.assemblyView.explodeFactor.toFixed(2);
+    if (valExp) valExp.textContent = `${Math.round(this.assemblyView.explodeFactor * 100)}%`;
+    const colBtn = document.getElementById('btn-part-colors') as HTMLButtonElement | null;
+    colBtn?.classList.toggle('active', this.assemblyView.colorByPart);
   }
 
   private addTolInternal(
@@ -295,6 +382,18 @@ export class AppController {
       this.functionalLimitMm,
     );
 
+    if (this.model.partNames.length > 1 && this.assemblyClosing) {
+      this.assemblyClosing.functionalLimitMm = this.functionalLimitMm;
+      this.assemblyChainReport = runAssemblyChainSimulation(
+        this.model,
+        this.tolerances,
+        this.assemblyMates,
+        this.assemblyClosing,
+      );
+    } else {
+      this.assemblyChainReport = null;
+    }
+
     this.viewport.syncState({
       datums: this.datums,
       tolerances: this.tolerances,
@@ -302,6 +401,9 @@ export class AppController {
       selectedId: this.selectedId,
       activeEnvelopeTargetId: this.envelopeTargetOverride,
       sdtReport: this.sdtReport,
+      assemblyView: this.assemblyView,
+      assemblyMates: this.assemblyMates,
+      assemblyChainReport: this.assemblyChainReport,
       rebuildGeometry,
     });
 
@@ -331,6 +433,8 @@ export class AppController {
     const selectables = this.model.features.filter((f) => f.selectable);
     this.el<HTMLElement>('tree-count').textContent = String(selectables.length);
     const q = this.treeFilterQuery;
+    const isAssembly = this.model.partNames.length > 1;
+    const isLight = document.documentElement.dataset.theme === 'light';
 
     const byPart = new Map<string, CadFeature[]>();
     for (const f of this.model.features) {
@@ -354,9 +458,17 @@ export class AppController {
       return hay.includes(q);
     };
 
+    const isolatedPart = isAssembly
+      ? (() => {
+          const vis = this.model.partNames.filter(
+            (p) => (this.assemblyView.partModes[p] ?? 'solid') !== 'hidden',
+          );
+          return vis.length === 1 ? vis[0] : null;
+        })()
+      : null;
+
     let html = '';
     for (const [partName, feats] of byPart.entries()) {
-      // Group integral features with their derived centerline right below them!
       const integral = feats.filter((f) => !f.derived);
       const derivedByParent = new Map<string, CadFeature[]>();
       for (const f of feats.filter((x) => x.derived)) {
@@ -376,7 +488,36 @@ export class AppController {
       }
       if (ordered.length === 0) continue;
 
-      html += `<div class="tree-part-head"><span>${escapeHtml(partName)}</span><span>${feats.filter((x) => !x.derived).length} Flächen</span></div>`;
+      const mode: PartDisplayMode = this.assemblyView.partModes[partName] ?? 'solid';
+      const partIdx = Math.max(0, this.model.partNames.indexOf(partName));
+      const swatchCss = isAssembly && this.assemblyView.colorByPart
+        ? hexNumToCss(getPartColorNum(partIdx, isLight, true, this.model.partColors?.[partName]))
+        : null;
+      const isIso = isolatedPart === partName;
+      const headCls = [
+        'tree-part-head',
+        mode === 'hidden' ? 'is-hidden' : '',
+        mode === 'ghost' ? 'is-ghost' : '',
+      ]
+        .filter(Boolean)
+        .join(' ');
+
+      html += `<div class="${headCls}">`
+        + `<span class="tree-part-left">`
+        + (swatchCss ? `<span class="part-color-dot" style="background:${swatchCss}"></span>` : '')
+        + `<span class="tree-part-title" title="${escapeHtml(partName)}">${escapeHtml(partName)}</span>`
+        + `</span>`;
+
+      if (isAssembly) {
+        html += `<span class="part-actions">`
+          + `<button type="button" class="part-act-btn ${mode === 'hidden' ? 'active' : ''}" data-part-hide="${escapeHtml(partName)}" title="${mode === 'hidden' ? 'Bauteil einblenden' : 'Bauteil ausblenden'}">${mode === 'hidden' ? '◌' : '👁'}</button>`
+          + `<button type="button" class="part-act-btn ${mode === 'ghost' ? 'active' : ''}" data-part-ghost="${escapeHtml(partName)}" title="${mode === 'ghost' ? 'Deckend darstellen' : 'Halbtransparent (Geist)'}">◐</button>`
+          + `<button type="button" class="part-act-btn ${isIso ? 'active' : ''}" data-part-isolate="${escapeHtml(partName)}" title="${isIso ? 'Alle Bauteile wieder anzeigen' : 'Nur dieses Bauteil isolieren'}">◎</button>`
+          + `</span>`;
+      } else {
+        html += `<span>${integral.length} Flächen</span>`;
+      }
+      html += `</div>`;
 
       for (const f of ordered) {
         const isSel = f.id === this.selectedId;
@@ -388,6 +529,7 @@ export class AppController {
           isSel ? 'selected' : '',
           f.derived ? 'derived' : '',
           !f.selectable ? 'disabled-feat' : '',
+          mode === 'hidden' ? 'part-hidden' : '',
         ]
           .filter(Boolean)
           .join(' ');
@@ -406,9 +548,54 @@ export class AppController {
     }
     container.innerHTML = html;
 
+    // Bind per-part visibility / ghost / isolate buttons
+    container.querySelectorAll<HTMLButtonElement>('[data-part-hide]').forEach((btn) => {
+      btn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        const pn = btn.dataset.partHide!;
+        const cur = this.assemblyView.partModes[pn] ?? 'solid';
+        this.assemblyView.partModes[pn] = cur === 'hidden' ? 'solid' : 'hidden';
+        this.refreshAll(true);
+      });
+    });
+
+    container.querySelectorAll<HTMLButtonElement>('[data-part-ghost]').forEach((btn) => {
+      btn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        const pn = btn.dataset.partGhost!;
+        const cur = this.assemblyView.partModes[pn] ?? 'solid';
+        this.assemblyView.partModes[pn] = cur === 'ghost' ? 'solid' : 'ghost';
+        this.refreshAll(true);
+      });
+    });
+
+    container.querySelectorAll<HTMLButtonElement>('[data-part-isolate]').forEach((btn) => {
+      btn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        const pn = btn.dataset.partIsolate!;
+        const visibleParts = this.model.partNames.filter(
+          (p) => (this.assemblyView.partModes[p] ?? 'solid') !== 'hidden',
+        );
+        if (visibleParts.length === 1 && visibleParts[0] === pn) {
+          this.assemblyView.partModes = {};
+          this.showToast('Alle Bauteile wieder eingeblendet.');
+        } else {
+          for (const p of this.model.partNames) {
+            this.assemblyView.partModes[p] = p === pn ? 'solid' : 'hidden';
+          }
+          this.showToast(`Bauteil „${pn}“ isoliert.`);
+        }
+        this.refreshAll(true);
+      });
+    });
+
     container.querySelectorAll<HTMLButtonElement>('.tree-item[data-feat-id]').forEach((btn) => {
       const fid = btn.dataset.featId!;
       btn.addEventListener('click', () => {
+        const feat = this.model.features.find((f) => f.id === fid);
+        if (feat && (this.assemblyView.partModes[feat.partName] ?? 'solid') === 'hidden') {
+          this.assemblyView.partModes[feat.partName] = 'solid';
+        }
         this.selectedId = fid;
         this.syncEditorToSelection();
         this.refreshAll(true);
@@ -859,12 +1046,35 @@ export class AppController {
     });
   }
 
-  /* ==================== RENDER: SDT MONTE-CARLO & HISTOGRAM ==================== */
+  /* ==================== RENDER: SDT MONTE-CARLO & ASSEMBLY CHAIN ==================== */
   private renderSdtPanel(): void {
     const body = this.el<HTMLElement>('sdt-body');
+    const isAssembly = this.model.partNames.length > 1;
+    const badge = document.getElementById('sdt-chain-badge');
+    if (badge) {
+      badge.style.display = isAssembly ? '' : 'none';
+      const activeCnt = this.assemblyMates.filter((m) => m.active).length;
+      badge.textContent = `${activeCnt} Kont.`;
+    }
+    if (!isAssembly) this.sdtTab = 'single';
+
+    const tabsHtml = isAssembly
+      ? `<div class="sdt-tabs">`
+        + `<button type="button" class="sdt-tab ${this.sdtTab === 'single' ? 'active' : ''}" data-sdt-tab="single">Einzelteil (DRF)</button>`
+        + `<button type="button" class="sdt-tab ${this.sdtTab === 'chain' ? 'active' : ''}" data-sdt-tab="chain">⛓ Baugruppen-Kette</button>`
+        + `</div>`
+      : '';
+
+    if (this.sdtTab === 'chain' && isAssembly) {
+      this.renderAssemblyChainTab(body, tabsHtml);
+      return;
+    }
+
     const rep = this.sdtReport;
     if (!rep) {
-      body.innerHTML = `<div style="color:var(--text-muted); font-size:11.5px;">Keine aktive Toleranz für die SDT-Simulation vorhanden.</div>`;
+      body.innerHTML = tabsHtml
+        + `<div style="color:var(--text-muted); font-size:11.5px;">Keine aktive Toleranz für die SDT-Simulation vorhanden.</div>`;
+      this.bindSdtTabButtons(body);
       return;
     }
 
@@ -872,7 +1082,8 @@ export class AppController {
     const statusCls = rep.goldenOk ? (ratioPct <= 70 ? 'ok' : 'warn') : 'err';
     const statusTxt = rep.goldenOk ? `IO (${ratioPct}%)` : `NIO (${ratioPct}%)`;
 
-    body.innerHTML = `<div class="form-row">`
+    body.innerHTML = tabsHtml
+      + `<div class="form-row">`
       + `<label class="form-label" for="sdt-limit"><span>Funktionsgrenze (mm)</span><span>N = ${rep.samplesCount} SDT</span></label>`
       + `<input type="number" id="sdt-limit" class="form-input form-input-mono" min="0.005" max="2" step="0.01" value="${this.functionalLimitMm.toFixed(3)}" />`
       + `</div>`
@@ -882,6 +1093,7 @@ export class AppController {
       + `</div>`
       + `<canvas id="sdt-hist" class="hist-canvas"></canvas>`;
 
+    this.bindSdtTabButtons(body);
     body.querySelector<HTMLInputElement>('#sdt-limit')?.addEventListener('change', (e) => {
       const v = Number((e.target as HTMLInputElement).value);
       if (Number.isFinite(v) && v > 0) {
@@ -894,7 +1106,276 @@ export class AppController {
     if (canvas) this.drawHistogram(canvas, rep);
   }
 
-  private drawHistogram(canvas: HTMLCanvasElement, rep: SdtReport): void {
+  private bindSdtTabButtons(body: HTMLElement): void {
+    body.querySelectorAll<HTMLButtonElement>('[data-sdt-tab]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        this.sdtTab = btn.dataset.sdtTab as 'single' | 'chain';
+        this.renderSdtPanel();
+      });
+    });
+  }
+
+  private renderAssemblyChainTab(body: HTMLElement, tabsHtml: string): void {
+    const selectables = this.model.features.filter((f) => f.selectable);
+    const byId = new Map(this.model.features.map((f) => [f.id, f]));
+    const mateTypeMeta: Record<MateType, { lbl: string; sym: string }> = {
+      planar: { lbl: 'Plan', sym: '◫' },
+      coaxial: { lbl: 'Passung', sym: '◎' },
+      distance: { lbl: 'Distanz', sym: '↔' },
+    };
+
+    // 1. Mates section
+    const matesHeader = `<div class="mate-head">`
+      + `<span class="form-label" style="margin:0;">Fügekontakte (${this.assemblyMates.filter((m) => m.active).length})</span>`
+      + `<span class="mate-head-btns">`
+      + `<button type="button" id="btn-mates-auto" class="btn btn-sm" title="Touch-Ebenen &amp; koaxiale Passungen automatisch erkennen">⚡ Auto</button>`
+      + `<button type="button" id="btn-mate-add-toggle" class="btn btn-sm ${this.showAddMateForm ? 'btn-primary' : ''}" title="Neuen Fügekontakt zwischen zwei Bauteilen anlegen">${this.showAddMateForm ? '× Schließen' : '+ Kontakt'}</button>`
+      + `</span></div>`;
+
+    let addFormHtml = '';
+    if (this.showAddMateForm) {
+      const featOpts = selectables
+        .map((f) => `<option value="${f.id}">${escapeHtml(f.id)} · ${escapeHtml(f.partName)} (${f.derived ? 'Achse' : f.type})</option>`)
+        .join('');
+      const defB = selectables.find((f) => f.partName !== selectables[0]?.partName)?.id ?? selectables[0]?.id ?? '';
+      addFormHtml = `<div class="mate-add-form">`
+        + `<div class="mate-add-grid">`
+        + `<select id="mate-new-type" class="form-select"><option value="planar">◫ Plananlage</option><option value="coaxial" selected>◎ Zylinderpassung</option><option value="distance">↔ Distanz/Anschlag</option></select>`
+        + `<input type="number" id="mate-new-clear" class="form-input form-input-mono" min="0" max="2" step="0.005" value="0.025" title="Fügespiel / Spalt in mm" />`
+        + `</div>`
+        + `<div class="preset-row">`
+        + ISO_FIT_PRESETS.map((p) => `<button type="button" class="preset-btn" data-fit-preset="${p.clearanceMm}">${p.label}</button>`).join('')
+        + `</div>`
+        + `<select id="mate-new-a" class="form-select" title="Element auf Bauteil A">${featOpts}</select>`
+        + `<select id="mate-new-b" class="form-select" title="Element auf Bauteil B">${featOpts.replace(`value="${defB}"`, `value="${defB}" selected`)}</select>`
+        + `<button type="button" id="btn-mate-save" class="btn btn-sm btn-primary">+ Fügekontakt speichern</button>`
+        + `</div>`;
+    }
+
+    const matesListHtml = this.assemblyMates.length === 0
+      ? `<div style="color:var(--text-muted); font-size:11px;">Noch keine Fügekontakte definiert. Klicke „⚡ Auto“ oder „+ Kontakt“.</div>`
+      : `<div class="mate-list">`
+        + this.assemblyMates
+          .map((m) => {
+            const fA = byId.get(m.featAId);
+            const fB = byId.get(m.featBId);
+            const meta = mateTypeMeta[m.type];
+            const pairTxt = `${fA?.id ?? m.featAId} (${shortPart(fA?.partName ?? '')}) ↔ ${fB?.id ?? m.featBId} (${shortPart(fB?.partName ?? '')})`;
+            return `<div class="mate-row ${m.active ? '' : 'inactive'}">`
+              + `<div class="mate-row-top">`
+              + `<span class="mate-pill ${m.type}">${meta.sym} ${meta.lbl}</span>`
+              + `<span class="mate-pair-lbl" title="${escapeHtml(pairTxt)}">${escapeHtml(pairTxt)}</span>`
+              + `<button type="button" class="panel-head-btn" data-mate-toggle="${m.id}" title="${m.active ? 'Deaktivieren' : 'Aktivieren'}">${m.active ? '👁' : '○'}</button>`
+              + `<button type="button" class="panel-head-btn" data-mate-del="${m.id}" title="Kontakt löschen">×</button>`
+              + `</div>`
+              + `<div class="mate-row-bot">`
+              + `<span>${m.type === 'coaxial' ? 'Passungsspiel (⌀ mm)' : 'Spalt / Spiel (mm)'}</span>`
+              + `<input type="number" class="mate-clear-inp" data-mate-clear="${m.id}" min="0" max="2" step="0.005" value="${m.clearanceMm.toFixed(3)}" />`
+              + `</div></div>`;
+          })
+          .join('')
+        + `</div>`;
+
+    // 2. Closing measurement selectors
+    const closing = this.assemblyClosing ?? pickDefaultAssemblyClosing(this.model, this.assemblyMates, this.functionalLimitMm);
+    if (closing && !this.assemblyClosing) this.assemblyClosing = closing;
+    const featSelectOpts = (curId: string) =>
+      selectables
+        .map(
+          (f) =>
+            `<option value="${f.id}" ${f.id === curId ? 'selected' : ''}>${escapeHtml(f.id)} · ${escapeHtml(shortPart(f.partName))} – ${escapeHtml(f.name.replace(/^[^–]+–\s*/, ''))}</option>`,
+        )
+        .join('');
+
+    const closingHtml = closing
+      ? `<div class="form-row">`
+        + `<label class="form-label"><span>Schließmaß: Start → Ziel</span><span>Richtung</span></label>`
+        + `<select id="chain-ref-sel" class="form-select">${featSelectOpts(closing.refFeatureId)}</select>`
+        + `<select id="chain-tgt-sel" class="form-select">${featSelectOpts(closing.targetFeatureId)}</select>`
+        + `<div class="mate-add-grid">`
+        + `<select id="chain-dir-sel" class="form-select">`
+        + (
+          [
+            ['auto', 'Auto'],
+            ['radial', 'Radial (⌀)'],
+            ['axial', 'Axial'],
+            ['x', 'X-Achse'],
+            ['y', 'Y-Achse'],
+            ['z', 'Z-Achse'],
+          ] as Array<[ClosingDirection, string]>
+        )
+          .map(([v, l]) => `<option value="${v}" ${closing.direction === v ? 'selected' : ''}>${l}</option>`)
+          .join('')
+        + `</select>`
+        + `<input type="number" id="chain-limit" class="form-input form-input-mono" min="0.005" max="5" step="0.01" value="${this.functionalLimitMm.toFixed(3)}" title="Funktionsgrenze in mm" />`
+        + `</div></div>`
+      : '';
+
+    // 3. Results, path breadcrumb, sensitivity bars & histogram
+    const rep = this.assemblyChainReport;
+    let resHtml = '';
+    if (!rep || !rep.valid) {
+      resHtml = `<div class="alert-box alert-warn">⚠ ${escapeHtml(rep?.errorMessage ?? 'Baugruppen-Kette nicht vollständig verbunden.')}</div>`;
+    } else {
+      const ratioPct = Math.round(rep.goldenRatio * 100);
+      const statusCls = rep.goldenOk ? (ratioPct <= 70 ? 'ok' : 'warn') : 'err';
+      const statusTxt = rep.goldenOk ? `IO (${ratioPct}%)` : `NIO (${ratioPct}%)`;
+      const dia = rep.isRadial ? '⌀' : '';
+      const pathHtml = `<div class="chain-path-pills">`
+        + rep.pathParts
+          .map((p) => `<span class="chain-part-chip" title="${escapeHtml(p)}">${escapeHtml(shortPart(p))}</span>`)
+          .join('<span>→</span>')
+        + `</div>`;
+
+      const metricsHtml = `<div class="metric-grid">`
+        + `<div class="metric-box"><div class="metric-lbl">99,7 % MC (N=${rep.samplesCount})</div><div class="metric-val accent">${dia}${formatDinDecimal(rep.p997Mm, 3)} mm</div><div class="contrib-note">σ = ${formatUm(rep.stdMm)} · Cp ${rep.cp >= 9.9 ? '>9' : formatDinDecimal(rep.cp, 2)}</div></div>`
+        + `<div class="metric-box"><div class="metric-lbl">Grenzwert-Check</div><div class="metric-val ${statusCls}">${statusTxt}</div><div class="contrib-note">WC ${dia}${formatUm(rep.worstCaseMm)} · ${rep.ppmReject} ppm</div></div>`
+        + `</div>`;
+
+      const sensHtml = rep.contributors.length > 0
+        ? `<div class="contrib-list">`
+          + rep.contributors
+            .slice(0, 6)
+            .map(
+              (c) =>
+                `<div class="sens-row">`
+                + `<div class="sens-row-top">`
+                + `<span title="${escapeHtml(c.note)}"><strong>${c.symbol} ${escapeHtml(c.label)}</strong></span>`
+                + `<span class="pb-mono">${Math.round(c.rssSharePct)}% · ${formatUm(c.wcMm)}</span>`
+                + `</div>`
+                + `<div class="sens-bar-track"><div class="sens-bar-fill ${c.kind}" style="width:${Math.max(3, Math.min(100, c.rssSharePct)).toFixed(1)}%"></div></div>`
+                + `</div>`,
+            )
+            .join('')
+          + `</div>`
+        : '';
+
+      const warnHtml = rep.warnings
+        .map((w) => `<div class="alert-box alert-warn">⚠ ${escapeHtml(w)}</div>`)
+        .join('');
+
+      resHtml = pathHtml + metricsHtml + sensHtml + warnHtml + `<canvas id="sdt-hist" class="hist-canvas"></canvas>`;
+    }
+
+    body.innerHTML = tabsHtml + matesHeader + addFormHtml + matesListHtml + closingHtml + resHtml;
+
+    // Bind events
+    this.bindSdtTabButtons(body);
+
+    body.querySelector('#btn-mates-auto')?.addEventListener('click', () => {
+      this.assemblyMates = detectAssemblyMates(this.model);
+      this.nextMateId = this.assemblyMates.length + 1;
+      if (!this.assemblyClosing) {
+        this.assemblyClosing = pickDefaultAssemblyClosing(
+          this.model,
+          this.assemblyMates,
+          this.functionalLimitMm,
+        );
+      }
+      this.showToast(`${this.assemblyMates.length} Fügekontakte automatisch erkannt.`);
+      this.refreshAll(true);
+    });
+
+    body.querySelector('#btn-mate-add-toggle')?.addEventListener('click', () => {
+      this.showAddMateForm = !this.showAddMateForm;
+      this.renderSdtPanel();
+    });
+
+    body.querySelectorAll<HTMLButtonElement>('[data-fit-preset]').forEach((b) => {
+      b.addEventListener('click', () => {
+        const inp = body.querySelector<HTMLInputElement>('#mate-new-clear');
+        if (inp) inp.value = Number(b.dataset.fitPreset).toFixed(3);
+      });
+    });
+
+    body.querySelector('#btn-mate-save')?.addEventListener('click', () => {
+      const typ = (body.querySelector<HTMLSelectElement>('#mate-new-type')?.value ?? 'coaxial') as MateType;
+      const featAId = body.querySelector<HTMLSelectElement>('#mate-new-a')?.value ?? '';
+      const featBId = body.querySelector<HTMLSelectElement>('#mate-new-b')?.value ?? '';
+      const clearVal = Math.max(0, Number(body.querySelector<HTMLInputElement>('#mate-new-clear')?.value ?? 0));
+      const fA = byId.get(featAId);
+      const fB = byId.get(featBId);
+      if (!fA || !fB || fA.partName === fB.partName) {
+        this.showToast('Bitte zwei Elemente auf unterschiedlichen Bauteilen wählen.');
+        return;
+      }
+      this.assemblyMates.push({
+        id: `M${this.nextMateId++}`,
+        type: typ,
+        featAId,
+        featBId,
+        clearanceMm: Number.isFinite(clearVal) ? clearVal : 0,
+        active: true,
+      });
+      this.showAddMateForm = false;
+      this.showToast(`Fügekontakt ${featAId} ↔ ${featBId} hinzugefügt.`);
+      this.refreshAll(true);
+    });
+
+    body.querySelectorAll<HTMLButtonElement>('[data-mate-toggle]').forEach((b) => {
+      b.addEventListener('click', () => {
+        const m = this.assemblyMates.find((x) => x.id === b.dataset.mateToggle);
+        if (m) {
+          m.active = !m.active;
+          this.refreshAll(true);
+        }
+      });
+    });
+
+    body.querySelectorAll<HTMLButtonElement>('[data-mate-del]').forEach((b) => {
+      b.addEventListener('click', () => {
+        this.assemblyMates = this.assemblyMates.filter((x) => x.id !== b.dataset.mateDel);
+        this.refreshAll(true);
+      });
+    });
+
+    body.querySelectorAll<HTMLInputElement>('[data-mate-clear]').forEach((inp) => {
+      inp.addEventListener('change', () => {
+        const m = this.assemblyMates.find((x) => x.id === inp.dataset.mateClear);
+        const v = Number(inp.value);
+        if (m && Number.isFinite(v) && v >= 0) {
+          m.clearanceMm = v;
+          this.refreshAll(true);
+        }
+      });
+    });
+
+    body.querySelector<HTMLSelectElement>('#chain-ref-sel')?.addEventListener('change', (e) => {
+      if (this.assemblyClosing) {
+        this.assemblyClosing.refFeatureId = (e.target as HTMLSelectElement).value;
+        this.refreshAll(true);
+      }
+    });
+    body.querySelector<HTMLSelectElement>('#chain-tgt-sel')?.addEventListener('change', (e) => {
+      if (this.assemblyClosing) {
+        this.assemblyClosing.targetFeatureId = (e.target as HTMLSelectElement).value;
+        this.refreshAll(true);
+      }
+    });
+    body.querySelector<HTMLSelectElement>('#chain-dir-sel')?.addEventListener('change', (e) => {
+      if (this.assemblyClosing) {
+        this.assemblyClosing.direction = (e.target as HTMLSelectElement).value as ClosingDirection;
+        this.refreshAll(true);
+      }
+    });
+    body.querySelector<HTMLInputElement>('#chain-limit')?.addEventListener('change', (e) => {
+      const v = Number((e.target as HTMLInputElement).value);
+      if (Number.isFinite(v) && v > 0) {
+        this.functionalLimitMm = v;
+        this.refreshAll(false);
+      }
+    });
+
+    if (rep?.valid) {
+      const canvas = body.querySelector<HTMLCanvasElement>('#sdt-hist');
+      if (canvas) this.drawHistogram(canvas, rep);
+    }
+  }
+
+  private drawHistogram(
+    canvas: HTMLCanvasElement,
+    rep: { bins: SdtHistogramBin[]; worstCaseMm: number; functionalLimitMm?: number },
+  ): void {
     const dpr = Math.min(window.devicePixelRatio || 1, 2);
     const w = canvas.clientWidth || 290;
     const h = canvas.clientHeight || 116;
@@ -927,6 +1408,25 @@ export class AppController {
     });
     ctx.globalAlpha = 1;
 
+    // Optional dashed red specification limit lines when functional limit lies within ±wcHalf
+    const wcHalf = Math.max(1e-4, 0.5 * rep.worstCaseMm);
+    if (rep.functionalLimitMm && rep.functionalLimitMm * 0.5 < wcHalf * 0.98) {
+      const limHalf = 0.5 * rep.functionalLimitMm;
+      ctx.save();
+      ctx.strokeStyle = '#ef4444';
+      ctx.lineWidth = 1.25;
+      ctx.setLineDash([3, 3]);
+      for (const sgn of [-1, 1]) {
+        const frac = (sgn * limHalf + wcHalf) / (2 * wcHalf);
+        const x = padL + frac * plotW;
+        ctx.beginPath();
+        ctx.moveTo(x, padT);
+        ctx.lineTo(x, padT + plotH);
+        ctx.stroke();
+      }
+      ctx.restore();
+    }
+
     // Baseline & axis ticks
     ctx.strokeStyle = isLight ? 'rgba(15,23,42,0.2)' : 'rgba(148,163,184,0.28)';
     ctx.beginPath();
@@ -934,7 +1434,6 @@ export class AppController {
     ctx.lineTo(w - padR, padT + plotH);
     ctx.stroke();
 
-    const wcHalf = 0.5 * rep.worstCaseMm;
     ctx.fillStyle = txtCol;
     ctx.font = '600 9.5px "JetBrains Mono", monospace';
     ctx.textAlign = 'left';
@@ -1166,6 +1665,50 @@ export class AppController {
     });
   }
 
+  private bindAssemblyControls(): void {
+    const slExp = document.getElementById('sl-explode') as HTMLInputElement | null;
+    const valExp = document.getElementById('val-explode');
+    slExp?.addEventListener('input', () => {
+      this.assemblyView.explodeFactor = Number(slExp.value) || 0;
+      if (valExp) valExp.textContent = `${Math.round(this.assemblyView.explodeFactor * 100)}%`;
+      this.viewport.syncState({
+        datums: this.datums,
+        tolerances: this.tolerances,
+        deformState: this.deform,
+        selectedId: this.selectedId,
+        activeEnvelopeTargetId: this.envelopeTargetOverride,
+        sdtReport: this.sdtReport,
+        assemblyView: this.assemblyView,
+        assemblyMates: this.assemblyMates,
+        assemblyChainReport: this.assemblyChainReport,
+        rebuildGeometry: true,
+      });
+    });
+
+    const colBtn = document.getElementById('btn-part-colors') as HTMLButtonElement | null;
+    colBtn?.addEventListener('click', () => {
+      this.assemblyView.colorByPart = !this.assemblyView.colorByPart;
+      colBtn.classList.toggle('active', this.assemblyView.colorByPart);
+      this.refreshAll(false);
+    });
+
+    const resetBtn = document.getElementById('btn-parts-reset') as HTMLButtonElement | null;
+    resetBtn?.addEventListener('click', () => {
+      this.assemblyView.partModes = {};
+      this.assemblyView.explodeFactor = 0;
+      this.syncAssemblyToolbarUi();
+      this.refreshAll(true);
+      this.showToast('Alle Bauteile eingeblendet & Explosion zurückgesetzt.');
+    });
+
+    const togMates = document.getElementById('tog-mates') as HTMLButtonElement | null;
+    togMates?.addEventListener('click', () => {
+      this.assemblyView.showMates = !this.assemblyView.showMates;
+      togMates.classList.toggle('active', this.assemblyView.showMates);
+      this.refreshAll(true);
+    });
+  }
+
   private setTheme(light: boolean): void {
     const root = document.documentElement;
     root.classList.add('theme-switching');
@@ -1174,9 +1717,14 @@ export class AppController {
     window.requestAnimationFrame(() => root.classList.remove('theme-switching'));
     this.el<HTMLButtonElement>('btn-theme').textContent = light ? '☾ Dunkel' : '☀ Hell';
     this.viewport.setTheme(light);
-    if (this.sdtReport) {
+    this.renderFeatureTree();
+    const activeRep =
+      this.sdtTab === 'chain' && this.assemblyChainReport?.valid
+        ? this.assemblyChainReport
+        : this.sdtReport;
+    if (activeRep) {
       const canvas = document.getElementById('sdt-hist') as HTMLCanvasElement | null;
-      if (canvas) this.drawHistogram(canvas, this.sdtReport);
+      if (canvas) this.drawHistogram(canvas, activeRep);
     }
   }
 
@@ -1485,6 +2033,9 @@ export class AppController {
           selectedId: this.selectedId,
           activeEnvelopeTargetId: this.envelopeTargetOverride,
           sdtReport: this.sdtReport,
+          assemblyView: this.assemblyView,
+          assemblyMates: this.assemblyMates,
+          assemblyChainReport: this.assemblyChainReport,
           rebuildGeometry: true,
         });
         this.updateTelemetryBadge();
@@ -1514,6 +2065,11 @@ function getPanelAfterY(col: HTMLElement, y: number, dragged: HTMLElement): HTML
     }
   }
   return closest.el;
+}
+
+function shortPart(name: string): string {
+  const cleaned = name.replace(/^Bauteil\s+\d+\s*[–-]\s*/i, '').trim();
+  return cleaned || name;
 }
 
 function escapeHtml(s: string): string {
