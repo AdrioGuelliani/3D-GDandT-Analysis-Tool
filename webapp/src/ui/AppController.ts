@@ -18,6 +18,7 @@ import {
   svgTolSymbol,
   TOL_META,
   TOL_ORDER,
+  usesDiameterZone,
 } from '../gdt/dinSymbols';
 import {
   analyzeDrf,
@@ -75,6 +76,8 @@ export class AppController {
   private editorValueMm = 0.02;
   private editorDrf: DatumLabel[] = [];
   private ctxValueMm = 0.02;
+  private ctxDrf: DatumLabel[] = [];
+  private ctxDrfUserTouched = false;
   private envelopeTargetOverride: string | null = null;
   private functionalLimitMm = 0.1;
   private sdtReport: SdtReport | null = null;
@@ -1636,6 +1639,23 @@ export class AppController {
   }
 
   /* ==================== 3D RIGHT-CLICK & SHIFT+RIGHT-CLICK CONTEXT MENU ==================== */
+  private isDatumOnSameFeature(lbl: DatumLabel, activeId: string): boolean {
+    const dfid = this.datums[lbl];
+    if (!dfid) return false;
+    if (dfid === activeId) return true;
+    const af = this.model.features.find((f) => f.id === activeId);
+    const df = this.model.features.find((f) => f.id === dfid);
+    return !!(af && df && (af.parentId === dfid || df.parentId === activeId));
+  }
+
+  private initCtxDrfFor(activeId: string): void {
+    this.ctxDrfUserTouched = false;
+    // Pre-select all valid existing model datums that do not lie on this feature itself
+    this.ctxDrf = (['A', 'B', 'C'] as DatumLabel[]).filter(
+      (lbl) => !!this.datums[lbl] && !this.isDatumOnSameFeature(lbl, activeId),
+    );
+  }
+
   private openContextMenu(ev: ContextMenuEvent): void {
     this.closeInlinePopover();
     if (!ev.activeId || ev.hits.length === 0) {
@@ -1653,6 +1673,7 @@ export class AppController {
       hits: ev.hits,
       activeId: ev.activeId,
     };
+    this.initCtxDrfFor(ev.activeId);
     this.renderContextMenu();
   }
 
@@ -1664,10 +1685,21 @@ export class AppController {
     if (!feat) return;
 
     const currentDatum = (['A', 'B', 'C'] as DatumLabel[]).find((l) => this.datums[l] === activeId) ?? null;
+    const featTols = this.tolerances.filter((t) => t.targetId === activeId);
+
+    // Keep ctxDrf pruned to currently valid, non-self model datums
+    this.ctxDrf = this.ctxDrf.filter(
+      (lbl) => !!this.datums[lbl] && !this.isDatumOnSameFeature(lbl, activeId),
+    );
+    if (!this.ctxDrfUserTouched) {
+      this.ctxDrf = (['A', 'B', 'C'] as DatumLabel[]).filter(
+        (lbl) => !!this.datums[lbl] && !this.isDatumOnSameFeature(lbl, activeId),
+      );
+    }
 
     const depthPills =
       this.ctxState.hits.length > 1
-        ? `<div class="ctx-section-lbl">Elemente unter Cursor (Shift+Rechtsklick)</div>`
+        ? `<div class="ctx-section-lbl"><span>Elemente unter Cursor</span><span class="ctx-section-hint">Shift+RMB</span></div>`
           + `<div class="ctx-depth-pills">`
           + this.ctxState.hits
             .map(
@@ -1678,51 +1710,138 @@ export class AppController {
           + `</div>`
         : '';
 
-    const datumBtns = `<div class="ctx-section-lbl">Bezug zuweisen (ISO 5459)</div>`
+    const datumBtns = `<div class="ctx-section-lbl"><span>Bezug (ISO 5459)</span><span class="ctx-section-hint">${currentDatum ? `Aktiv: ▲ ${currentDatum}` : 'Klick = setzen / lösen'}</span></div>`
       + `<div class="ctx-datum-row">`
       + (['A', 'B', 'C'] as DatumLabel[])
-        .map(
-          (lbl) =>
-            `<button type="button" class="btn btn-sm ${currentDatum === lbl ? 'btn-toggle active-green' : ''}" data-ctx-datum="${lbl}">▲ ${lbl}</button>`,
-        )
+        .map((lbl) => {
+          const isMine = currentDatum === lbl;
+          const otherId = !isMine ? this.datums[lbl] : null;
+          const title = isMine
+            ? `Bezug ${lbl} von ${activeId} entfernen`
+            : otherId
+              ? `Bezug ${lbl} von ${otherId} hierher verschieben`
+              : `Als Bezug ${lbl} zuweisen`;
+          return `<button type="button" class="btn btn-sm ${isMine ? 'btn-toggle active-green' : ''}" data-ctx-datum="${lbl}" title="${escapeHtml(title)}">▲ ${lbl}</button>`;
+        })
         .join('')
       + (currentDatum
-        ? `<button type="button" class="btn btn-sm" data-ctx-datum-clear="${currentDatum}" title="Bezug entfernen">×</button>`
+        ? `<button type="button" class="btn btn-sm ctx-clear-btn" data-ctx-datum-clear="${currentDatum}" title="Bezug ${currentDatum} entfernen">×</button>`
         : '')
       + `</div>`;
 
-    const presetBtns = `<div class="ctx-section-lbl">Toleranzwert (mm)</div>`
-      + `<div class="preset-row">`
+    const activeTolsHtml = featTols.length > 0
+      ? `<div class="ctx-section-lbl"><span>Vergeben auf ${escapeHtml(activeId)} (${featTols.length})</span><span class="ctx-section-hint">Wert / Bezug direkt ändern</span></div>`
+        + `<div class="ctx-active-list">`
+        + featTols
+          .map((tol) => {
+            const meta = TOL_META[tol.type];
+            const dia = usesDiameterZone(tol.type, feat.type) ? '⌀' : '';
+            const drfMini = meta.isForm
+              ? `<span class="ctx-section-hint" style="margin-left:auto;">Form</span>`
+              : `<span class="ctx-mini-drf">`
+                + (['A', 'B', 'C'] as DatumLabel[])
+                  .map((lbl) => {
+                    const assignedInModel = !!this.datums[lbl];
+                    const isSelf = this.isDatumOnSameFeature(lbl, activeId);
+                    const disabled = !assignedInModel || isSelf;
+                    const active = tol.datums.includes(lbl);
+                    const tip = !assignedInModel
+                      ? `Bezug ${lbl} noch nicht im Modell vergeben`
+                      : isSelf
+                        ? `Element ist selbst Bezug ${lbl}`
+                        : active
+                          ? `Bezug ${lbl} aus Toleranz entfernen`
+                          : `Bezug ${lbl} (${this.datums[lbl]}) zuweisen`;
+                    return `<button type="button" class="ctx-mini-drf-btn ${active ? 'active' : ''}" data-ctx-edit-drf="${tol.id}" data-ctx-edit-lbl="${lbl}" ${disabled ? 'disabled' : ''} title="${escapeHtml(tip)}">${lbl}</button>`;
+                  })
+                  .join('')
+                + `</span>`;
+            return `<div class="ctx-active-row ${tol.active ? '' : 'inactive'}">`
+              + `<span class="ctx-active-sym" title="${escapeHtml(meta.nameDe)}">${svgTolSymbol(tol.type, 13, meta.color)}${dia}</span>`
+              + `<input type="number" class="ctx-active-val" data-ctx-edit-val="${tol.id}" min="0.001" max="5" step="0.005" value="${tol.valueMm.toFixed(3)}" title="Toleranzwert in mm direkt ändern" />`
+              + drfMini
+              + `<span class="ctx-active-actions">`
+              + `<button type="button" class="panel-head-btn" data-ctx-tog-tol="${tol.id}" title="${tol.active ? 'Ausblenden' : 'Einblenden'}">${tol.active ? '👁' : '○'}</button>`
+              + `<button type="button" class="panel-head-btn" data-ctx-del-tol="${tol.id}" title="${escapeHtml(meta.nameDe)} entfernen">×</button>`
+              + `</span>`
+              + `</div>`;
+          })
+          .join('')
+        + `</div>`
+      : '';
+
+    const presetBtns = `<div class="ctx-section-lbl"><span>Toleranzwert (mm)</span><span class="ctx-section-hint">${formatUm(this.ctxValueMm)}</span></div>`
+      + `<div class="ctx-val-row">`
+      + `<div class="preset-row" style="flex:1;">`
       + VALUE_PRESETS.map(
         (v) =>
           `<button type="button" class="preset-btn ${Math.abs(v - this.ctxValueMm) < 1e-6 ? 'btn-primary' : ''}" data-ctx-val="${v}">${formatDinDecimal(v, 3)}</button>`,
       ).join('')
+      + `</div>`
+      + `<input type="number" id="ctx-custom-val" class="ctx-val-input" min="0.001" max="5" step="0.005" value="${this.ctxValueMm.toFixed(3)}" title="Beliebigen Toleranzwert in mm eingeben" />`
       + `</div>`;
 
-    const tolBtns = `<div class="ctx-section-lbl">Toleranz verteilen (kontextsensitiv)</div>`
+    const anyModelDatum = (['A', 'B', 'C'] as DatumLabel[]).some((l) => !!this.datums[l]);
+    const drfHint = !anyModelDatum
+      ? 'noch kein Bezug im Modell'
+      : this.ctxDrf.length > 0
+        ? this.ctxDrf.join(' | ')
+        : 'ohne Bezug';
+    const ctxDrfRow = `<div class="ctx-section-lbl"><span>Bezug für Lagetoleranz (DRF)</span><span class="ctx-section-hint">${escapeHtml(drfHint)}</span></div>`
+      + `<div class="drf-pick-row">`
+      + (['A', 'B', 'C'] as DatumLabel[])
+        .map((lbl) => {
+          const assignedInModel = !!this.datums[lbl];
+          const isSelf = this.isDatumOnSameFeature(lbl, activeId);
+          const disabled = !assignedInModel || isSelf;
+          const active = !disabled && this.ctxDrf.includes(lbl);
+          const tip = !assignedInModel
+            ? `Bezug ${lbl} ist noch nicht im Modell vergeben`
+            : isSelf
+              ? `Element ist selbst Bezug ${lbl}`
+              : active
+                ? `Bezug ${lbl} (${this.datums[lbl]}) abwählen`
+                : `Bezug ${lbl} (${this.datums[lbl]}) für neue Lagetoleranz wählen`;
+          return `<button type="button" class="drf-pick-btn ${active ? 'active' : ''}" data-ctx-drf="${lbl}" ${disabled ? 'disabled' : ''} title="${escapeHtml(tip)}">${lbl}</button>`;
+        })
+        .join('')
+      + `</div>`;
+
+    const tolBtns = `<div class="ctx-section-lbl"><span>Toleranzen (Klick = An / Aus)</span><span class="ctx-section-hint">kontextsensitiv</span></div>`
       + `<div class="tol-type-grid">`
       + TOL_ORDER.map((t) => {
         const c = getToleranceCompatibility(t, activeId, this.model);
         const m = TOL_META[t];
-        return `<button type="button" class="tol-type-btn" data-ctx-tol="${t}" ${c.allowed ? '' : 'disabled'} title="${escapeHtml(c.reason)}">`
-          + `${svgTolSymbol(t, 14, c.allowed ? m.color : 'currentColor')}<span>${m.shortDe}</span></button>`;
+        const existing = featTols.find((x) => x.type === t);
+        const tip = existing
+          ? `Vergeben (${formatDinDecimal(existing.valueMm, 3)} mm${existing.datums.length ? ` | ${existing.datums.join('|')}` : ''}) – Klicken zum Entfernen`
+          : c.allowed
+            ? `${c.reason} – Klicken zum Zuweisen`
+            : c.reason;
+        return `<button type="button" class="tol-type-btn ${existing ? 'assigned' : ''}" data-ctx-tol="${t}" ${c.allowed || existing ? '' : 'disabled'} title="${escapeHtml(tip)}">`
+          + `${svgTolSymbol(t, 14, c.allowed || existing ? m.color : 'currentColor')}<span>${m.shortDe}</span></button>`;
       }).join('')
       + `</div>`;
 
     menu.innerHTML = `<div class="ctx-header">`
+      + `<div class="ctx-header-left">`
       + `<span class="ctx-title" title="${escapeHtml(feat.name)}">${escapeHtml(feat.name)}</span>`
-      + `<button type="button" class="panel-head-btn" id="ctx-close">×</button>`
+      + (currentDatum ? `<span class="ctx-datum-pill">▲ ${currentDatum}</span>` : '')
+      + `</div>`
+      + `<button type="button" class="panel-head-btn" id="ctx-close" title="Schließen (Esc)">×</button>`
       + `</div>`
       + depthPills
       + datumBtns
+      + activeTolsHtml
       + presetBtns
+      + ctxDrfRow
       + tolBtns;
 
     menu.classList.add('open');
 
     // Clamp cleanly inside viewport bounds
-    const mw = menu.offsetWidth || 286;
-    const mh = menu.offsetHeight || 340;
+    const mw = menu.offsetWidth || 310;
+    const mh = menu.offsetHeight || 380;
     const left = Math.min(window.innerWidth - mw - 10, Math.max(10, this.ctxState.x + 4));
     const top = Math.min(window.innerHeight - mh - 10, Math.max(10, this.ctxState.y + 4));
     menu.style.left = `${left}px`;
@@ -1735,26 +1854,85 @@ export class AppController {
         if (!this.ctxState) return;
         this.ctxState.activeId = b.dataset.ctxSwitch!;
         this.selectedId = this.ctxState.activeId;
+        this.initCtxDrfFor(this.ctxState.activeId);
         this.syncEditorToSelection();
         this.refreshAll(true);
         this.renderContextMenu();
       });
     });
 
+    // Datum toggle: clicking active datum removes it; clicking inactive datum assigns it (menu stays open!)
     menu.querySelectorAll<HTMLButtonElement>('[data-ctx-datum]').forEach((b) => {
       b.addEventListener('click', () => {
-        this.assignDatum(b.dataset.ctxDatum as DatumLabel, activeId);
-        this.closeContextMenu();
+        const lbl = b.dataset.ctxDatum as DatumLabel;
+        const isAlreadyMine = this.datums[lbl] === activeId;
+        this.assignDatum(lbl, isAlreadyMine ? null : activeId);
+        this.renderContextMenu();
       });
     });
 
     menu.querySelectorAll<HTMLButtonElement>('[data-ctx-datum-clear]').forEach((b) => {
       b.addEventListener('click', () => {
         this.assignDatum(b.dataset.ctxDatumClear as DatumLabel, null);
-        this.closeContextMenu();
+        this.renderContextMenu();
       });
     });
 
+    // Inline editing of already-assigned tolerances on this element
+    menu.querySelectorAll<HTMLInputElement>('[data-ctx-edit-val]').forEach((inp) => {
+      const applyVal = () => {
+        const tol = this.tolerances.find((x) => x.id === inp.dataset.ctxEditVal);
+        const v = Number(inp.value);
+        if (tol && Number.isFinite(v) && v > 0 && v <= 5) {
+          tol.valueMm = v;
+          this.refreshAll(true);
+        }
+      };
+      inp.addEventListener('change', applyVal);
+      inp.addEventListener('keydown', (e) => {
+        if (e.key === 'Enter') applyVal();
+      });
+    });
+
+    menu.querySelectorAll<HTMLButtonElement>('[data-ctx-edit-drf]:not(:disabled)').forEach((b) => {
+      b.addEventListener('click', () => {
+        const tol = this.tolerances.find((x) => x.id === b.dataset.ctxEditDrf);
+        const lbl = b.dataset.ctxEditLbl as DatumLabel;
+        if (!tol) return;
+        if (tol.datums.includes(lbl)) {
+          tol.datums = tol.datums.filter((d) => d !== lbl);
+        } else {
+          tol.datums = [...tol.datums, lbl];
+        }
+        this.refreshAll(true);
+        this.renderContextMenu();
+      });
+    });
+
+    menu.querySelectorAll<HTMLButtonElement>('[data-ctx-tog-tol]').forEach((b) => {
+      b.addEventListener('click', () => {
+        const tol = this.tolerances.find((x) => x.id === b.dataset.ctxTogTol);
+        if (!tol) return;
+        tol.active = !tol.active;
+        this.refreshAll(true);
+        this.renderContextMenu();
+      });
+    });
+
+    menu.querySelectorAll<HTMLButtonElement>('[data-ctx-del-tol]').forEach((b) => {
+      b.addEventListener('click', () => {
+        const id = b.dataset.ctxDelTol!;
+        const target = this.tolerances.find((x) => x.id === id);
+        this.tolerances = this.tolerances.filter((x) => x.id !== id);
+        if (target) {
+          this.showToast(`${TOL_META[target.type].nameDe} von ${activeId} entfernt.`);
+        }
+        this.refreshAll(true);
+        this.renderContextMenu();
+      });
+    });
+
+    // Value presets & custom value input
     menu.querySelectorAll<HTMLButtonElement>('[data-ctx-val]').forEach((b) => {
       b.addEventListener('click', () => {
         this.ctxValueMm = Number(b.dataset.ctxVal);
@@ -1762,22 +1940,63 @@ export class AppController {
       });
     });
 
+    const customValInp = menu.querySelector<HTMLInputElement>('#ctx-custom-val');
+    customValInp?.addEventListener('change', () => {
+      const v = Number(customValInp.value);
+      if (Number.isFinite(v) && v > 0 && v <= 5) {
+        this.ctxValueMm = v;
+        this.renderContextMenu();
+      }
+    });
+
+    // Pre-selection of DRF for newly added orientation/location tolerances
+    menu.querySelectorAll<HTMLButtonElement>('[data-ctx-drf]:not(:disabled)').forEach((b) => {
+      b.addEventListener('click', () => {
+        const lbl = b.dataset.ctxDrf as DatumLabel;
+        this.ctxDrfUserTouched = true;
+        if (this.ctxDrf.includes(lbl)) {
+          this.ctxDrf = this.ctxDrf.filter((x) => x !== lbl);
+        } else {
+          this.ctxDrf = [...this.ctxDrf, lbl];
+        }
+        this.renderContextMenu();
+      });
+    });
+
+    // Tolerance type toggle buttons: add if not assigned, remove if already assigned (menu stays open!)
     menu.querySelectorAll<HTMLButtonElement>('[data-ctx-tol]:not(:disabled)').forEach((b) => {
       b.addEventListener('click', () => {
         const typ = b.dataset.ctxTol as ToleranceType;
-        const drf = TOL_META[typ].isForm
-          ? []
-          : pickBestDrfFor(typ, activeId, this.datums, this.model);
+        const existing = this.tolerances.filter((t) => t.targetId === activeId && t.type === typ);
+        if (existing.length > 0) {
+          this.tolerances = this.tolerances.filter((t) => !(t.targetId === activeId && t.type === typ));
+          this.showToast(`${TOL_META[typ].nameDe} von ${activeId} entfernt.`);
+          this.refreshAll(true);
+          this.renderContextMenu();
+          return;
+        }
+
+        let drf: DatumLabel[] = [];
+        if (!TOL_META[typ].isForm) {
+          if (this.ctxDrfUserTouched) {
+            drf = [...this.ctxDrf];
+          } else {
+            const best = pickBestDrfFor(typ, activeId, this.datums, this.model);
+            drf = best.length > 0 ? best : [...this.ctxDrf];
+          }
+        }
+
         if (!TOL_META[typ].isForm && drf.length === 0) {
           this.showToast(`Hinweis: ${TOL_META[typ].nameDe} angelegt – bitte noch einen Bezug (A/B/C) zuweisen.`);
         } else {
+          const drfTxt = drf.length > 0 ? ` | ${drf.join('|')}` : '';
           this.showToast(
-            `${TOL_META[typ].symbol} ${formatDinDecimal(this.ctxValueMm, 3)} mm auf ${activeId} zugewiesen.`,
+            `${TOL_META[typ].symbol} ${formatDinDecimal(this.ctxValueMm, 3)} mm${drfTxt} auf ${activeId} zugewiesen.`,
           );
         }
         this.addTolInternal(activeId, typ, this.ctxValueMm, drf);
-        this.closeContextMenu();
         this.refreshAll(true);
+        this.renderContextMenu();
       });
     });
   }
