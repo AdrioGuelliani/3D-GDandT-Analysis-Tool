@@ -117,6 +117,7 @@ export class AppController {
     showFcfLabels: true,
     showProbe: false,
     contactPointScale: 1.0,
+    generalDevMm: 0.06,
   };
   private phaseDir: 1 | -1 = 1;
 
@@ -237,6 +238,12 @@ export class AppController {
     const cScale = this.deform.contactPointScale ?? 1.0;
     if (slContact) slContact.value = cScale.toFixed(1);
     if (valContact) valContact.textContent = `${formatDinDecimal(cScale, 1)}×`;
+
+    const slGen = document.getElementById('sl-general-dev') as HTMLInputElement | null;
+    const valGen = document.getElementById('val-general-dev');
+    const gDev = this.deform.generalDevMm ?? 0.06;
+    if (slGen) slGen.value = gDev.toFixed(2);
+    if (valGen) valGen.textContent = gDev <= 1e-6 ? '0 µm (starr)' : formatUm(gDev);
   }
 
   private recommendAmpScale(diag: number): number {
@@ -380,6 +387,9 @@ export class AppController {
     if (typeof proj.deform?.contactPointScale === 'number') {
       this.deform.contactPointScale = proj.deform.contactPointScale;
     }
+    if (typeof proj.deform?.generalDevMm === 'number') {
+      this.deform.generalDevMm = proj.deform.generalDevMm;
+    }
     this.deform.playing = false;
     this.syncDeformSlidersUi();
     this.syncAssemblyToolbarUi();
@@ -416,6 +426,7 @@ export class AppController {
         ampScale: this.deform.ampScale,
         strength: this.deform.strength,
         contactPointScale: this.deform.contactPointScale ?? 1.0,
+        generalDevMm: this.deform.generalDevMm ?? 0.06,
       },
     };
   }
@@ -590,10 +601,11 @@ export class AppController {
     const tel = this.viewport.getTelemetry();
     const badge = this.el<HTMLElement>('pb-util');
     const hasActiveTol = this.tolerances.some((t) => t.active);
+    const freeMm = this.deform.generalDevMm ?? 0.06;
     if (!this.deform.enabled) {
       badge.textContent = 'Nominal (0%)';
     } else if (!hasActiveTol) {
-      badge.textContent = 'Keine Toleranz';
+      badge.textContent = freeMm > 1e-6 ? `Frei (${formatUm(freeMm)})` : 'Keine Toleranz';
     } else {
       const pct = Math.min(99, tel.maxUtilPct);
       badge.textContent = pct > 0 ? `Max ${pct}% · In Zone ✓` : 'In Zone ✓';
@@ -815,8 +827,9 @@ export class AppController {
     if (this.deform.showAssocDatums && (tel.assocPlanes.length > 0 || tel.assocAxes.length > 0)) {
       const lines: string[] = [];
       for (const ap of tel.assocPlanes) {
+        const ptWord = ap.contactPoints.length === 1 ? 'Hochpunkt' : 'Hochpunkte';
         lines.push(
-          `<div><strong>◫ Bezug ${ap.label} (${ap.featId})</strong>: Prüfplatte berührt ${ap.contactPoints.length} Hochpunkte · Kippung ${formatDinDecimal(ap.tiltDeg, 3)}° · Max. Spalt ${formatUm(ap.maxGapMm)}</div>`,
+          `<div><strong>◫ Bezug ${ap.label} (${ap.featId})</strong>: Prüfplatte berührt ${ap.contactPoints.length} ${ptWord} · Kippung ${formatDinDecimal(ap.tiltDeg, 3)}° · Max. Spalt ${formatUm(ap.maxGapMm)}</div>`,
         );
       }
       for (const aa of tel.assocAxes) {
@@ -2330,8 +2343,8 @@ export class AppController {
       }
       this.deform.playing = !this.deform.playing;
       syncPlayBtn();
-      if (this.deform.playing && !this.tolerances.some((t) => t.active)) {
-        this.showToast('Noch keine aktive Toleranz vergeben – bitte erst eine Toleranz zuweisen, um die Verformung zu sehen.');
+      if (this.deform.playing && !this.tolerances.some((t) => t.active) && (this.deform.generalDevMm ?? 0.06) <= 1e-6) {
+        this.showToast('Keine aktive Toleranz & Allgemeinabweichung = 0 – bitte Toleranz zuweisen oder Allgemeinabweichung erhöhen.');
       }
       this.refreshAll(true);
     });
@@ -2398,6 +2411,17 @@ export class AppController {
       const v = Number(slContact.value);
       this.deform.contactPointScale = Number.isFinite(v) ? v : 1.0;
       if (valContact) valContact.textContent = `${formatDinDecimal(this.deform.contactPointScale, 1)}×`;
+      this.refreshAll(true);
+    });
+
+    const slGen = document.getElementById('sl-general-dev') as HTMLInputElement | null;
+    const valGen = document.getElementById('val-general-dev');
+    slGen?.addEventListener('input', () => {
+      const v = Number(slGen.value);
+      this.deform.generalDevMm = Number.isFinite(v) ? Math.max(0, v) : 0.06;
+      if (valGen) {
+        valGen.textContent = this.deform.generalDevMm <= 1e-6 ? '0 µm (starr)' : formatUm(this.deform.generalDevMm);
+      }
       this.refreshAll(true);
     });
   }

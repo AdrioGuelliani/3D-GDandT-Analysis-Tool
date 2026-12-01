@@ -1,6 +1,6 @@
 import * as THREE from 'three';
 import type { CadFeature, CadModel, Vec3 } from '../cad/types';
-import { clamp, orthoBasis, vAdd, vDot, vScale, vSub } from '../cad/vec3';
+import { clamp, orthoBasis, rotateVectorBetween, vAdd, vCross, vDot, vNorm, vScale, vSub, vUnit } from '../cad/vec3';
 import {
   computePartExplodeOffsets,
   getPartColorHierarchy,
@@ -19,6 +19,7 @@ import {
   deformFaceMesh,
   evaluateDeformedAxisPoint,
   getFeatureLimits,
+  resolveToleranceZoneFrame,
 } from '../gdt/kinematics';
 import type {
   AssemblyChainReport,
@@ -26,6 +27,7 @@ import type {
   AssemblyViewState,
   AssociatedAxisDatum,
   AssociatedPlaneDatum,
+  AssocDrfContext,
   CombinedEnvelope,
   DatumLabel,
   DatumMap,
@@ -65,8 +67,60 @@ interface FaceRenderEntry {
   geometry: THREE.BufferGeometry;
   material: THREE.MeshStandardMaterial;
   edges: THREE.LineSegments | null;
+  edgeVertexPairs: Uint32Array;
   basePositions: Float32Array;
   isDeformed: boolean;
+}
+
+/**
+ * Precompute boundary & sharp-crease vertex index pairs once per face mesh so deformed CAD edges
+ * update in-place in O(E) with zero heap allocations on every animation frame.
+ */
+function extractBoundaryEdgeIndexPairs(
+  positions: Float32Array,
+  indices: Uint32Array,
+  creaseDeg = 22,
+): Uint32Array {
+  const cosThresh = Math.cos((creaseDeg * Math.PI) / 180);
+  const edgeMap = new Map<string, { a: number; b: number; n1: Vec3; count: number; sharp: boolean }>();
+
+  for (let i = 0; i + 2 < indices.length; i += 3) {
+    const i0 = indices[i];
+    const i1 = indices[i + 1];
+    const i2 = indices[i + 2];
+    const p0: Vec3 = [positions[i0 * 3], positions[i0 * 3 + 1], positions[i0 * 3 + 2]];
+    const p1: Vec3 = [positions[i1 * 3], positions[i1 * 3 + 1], positions[i1 * 3 + 2]];
+    const p2: Vec3 = [positions[i2 * 3], positions[i2 * 3 + 1], positions[i2 * 3 + 2]];
+    const cross = vCross(vSub(p1, p0), vSub(p2, p0));
+    if (vNorm(cross) < 1e-12) continue;
+    const n = vUnit(cross);
+
+    const triEdges: Array<[number, number]> = [
+      [i0, i1],
+      [i1, i2],
+      [i2, i0],
+    ];
+    for (const [u, v] of triEdges) {
+      const a = Math.min(u, v);
+      const b = Math.max(u, v);
+      const key = `${a}_${b}`;
+      const prev = edgeMap.get(key);
+      if (!prev) {
+        edgeMap.set(key, { a, b, n1: n, count: 1, sharp: false });
+      } else {
+        prev.count++;
+        if (vDot(prev.n1, n) < cosThresh) prev.sharp = true;
+      }
+    }
+  }
+
+  const out: number[] = [];
+  for (const e of edgeMap.values()) {
+    if (e.count === 1 || e.sharp) {
+      out.push(e.a, e.b);
+    }
+  }
+  return new Uint32Array(out);
 }
 
 interface Plane2DShape {
@@ -230,6 +284,7 @@ export class ThreeViewport {
 
   // Cached computed overlays for HUD & status readout
   private lastEnvelope: CombinedEnvelope | null = null;
+  private lastAssocDrf: AssocDrfContext | null = null;
   private lastAssocPlanes: AssociatedPlaneDatum[] = [];
   private lastAssocAxes: AssociatedAxisDatum[] = [];
   private lastDeformMaxUtil = 0;
@@ -424,8 +479,19 @@ export class ThreeViewport {
       mesh.userData = { featureId: feat.id };
       this.modelGroup.add(mesh);
 
-      // Crisp CAD boundary / sharp feature edge lines
-      const edgeGeo = new THREE.EdgesGeometry(geo, 22);
+      // Crisp CAD boundary / sharp feature edge lines (precomputed index pairs for 60 FPS live updates)
+      const idxArr = new Uint32Array(feat.mesh.indices);
+      const edgeVertexPairs = extractBoundaryEdgeIndexPairs(basePositions, idxArr, 22);
+      const edgeCoords = new Float32Array(edgeVertexPairs.length * 3);
+      for (let k = 0; k < edgeVertexPairs.length; k++) {
+        const vi = edgeVertexPairs[k] * 3;
+        const ei = k * 3;
+        edgeCoords[ei] = basePositions[vi];
+        edgeCoords[ei + 1] = basePositions[vi + 1];
+        edgeCoords[ei + 2] = basePositions[vi + 2];
+      }
+      const edgeGeo = new THREE.BufferGeometry();
+      edgeGeo.setAttribute('position', new THREE.BufferAttribute(edgeCoords, 3));
       const edgeMat = new THREE.LineBasicMaterial({
         color: this.isLightTheme ? 0x334155 : 0x0f172a,
         transparent: true,
@@ -440,6 +506,7 @@ export class ThreeViewport {
         geometry: geo,
         material: mat,
         edges,
+        edgeVertexPairs,
         basePositions,
         isDeformed: false,
       });
@@ -562,7 +629,16 @@ export class ThreeViewport {
           const s = s0 + (k / 12) * (s1 - s0);
           const rawPt =
             this.deformState && this.deformState.enabled
-              ? evaluateDeformedAxisPoint(feat, clamp(s, feat.axialMin, feat.axialMax), this.model, this.tolerances, this.deformState, visScale).point
+              ? evaluateDeformedAxisPoint(
+                  feat,
+                  clamp(s, feat.axialMin, feat.axialMax),
+                  this.model,
+                  this.tolerances,
+                  this.deformState,
+                  visScale,
+                  this.lastAssocDrf,
+                  this.datums,
+                ).point
               : vAdd(feat.origin, vScale(feat.axis, s));
           const pt = this.shiftPt(rawPt, feat.partName);
           const p2 = this.projectToScreen(pt);
@@ -749,9 +825,28 @@ export class ThreeViewport {
     fillOpacity: number,
     renderOrderBase: number,
     partOffset: Vec3 = [0, 0, 0],
+    rotateDir?: (v: Vec3) => Vec3,
   ): void {
-    const [e1, e2] = orthoBasis(normal);
-    const shape = computePlane2DShape(feat, origin, e1, e2, fallbackR);
+    // Compute 2D footprint in the feature's nominal basis, then rigidly rotate (e1, e2) to `normal`
+    // so rectangular plates stay aligned with CAD edges and never twist or shrink when tilting with Datum A!
+    let e1: Vec3;
+    let e2: Vec3;
+    let shape: Plane2DShape;
+    if (feat && feat.type === 'plane') {
+      const n0 = vUnit(feat.axis);
+      const [e1_0, e2_0] = orthoBasis(n0);
+      shape = computePlane2DShape(feat, feat.origin, e1_0, e2_0, fallbackR);
+      if (rotateDir) {
+        e1 = vUnit(rotateDir(e1_0));
+        e2 = vUnit(rotateDir(e2_0));
+      } else {
+        e1 = vUnit(rotateVectorBetween(e1_0, n0, normal));
+        e2 = vUnit(rotateVectorBetween(e2_0, n0, normal));
+      }
+    } else {
+      [e1, e2] = orthoBasis(normal);
+      shape = computePlane2DShape(feat, origin, e1, e2, fallbackR);
+    }
     const drawOrigin = vAdd(origin, partOffset);
 
     if (shape.isCircular) {
@@ -834,35 +929,79 @@ export class ThreeViewport {
     const visScale = state.ampScale;
     let maxUtil = 0;
 
-    // 1. Update live deformed face meshes (skip untouched nominal faces for 60 FPS on complex STEP models)
+    // =========================================================================
+    // STAGE 1: Compute live DIN EN ISO 5459 Associated Datum System (A -> B -> C)
+    // FIRST, so all datum-referenced 3D zones and deformed target features couple
+    // directly to the live tilted Prüfplatte A / shifted Bezugsachse B / DRF!
+    // =========================================================================
+    const assoc = computeAllAssociatedDatums(this.model, this.datums, this.tolerances, state, visScale);
+    this.lastAssocDrf = assoc;
+    this.lastAssocPlanes = assoc.planes;
+    this.lastAssocAxes = assoc.axes;
+
+    // =========================================================================
+    // STAGE 2A: Deform ALL selectable faces (untoleranced -> free deviation;
+    // toleranced -> strictly inside floating form or DRF-coupled moving zone!)
+    // =========================================================================
+    const floatingFrames = new Map<string, { origin?: Vec3; axis?: Vec3 }>();
     for (const entry of this.faceEntries) {
-      const lim = state.enabled ? getFeatureLimits(entry.feat, this.model, this.tolerances) : null;
+      if (this.getPartMode(entry.feat.partName) === 'hidden') continue;
+      const lim = state.enabled
+        ? getFeatureLimits(entry.feat, this.model, this.tolerances, state, this.datums)
+        : null;
       const shouldDeform = !!lim?.hasAny;
       if (!shouldDeform && !entry.isDeformed) continue;
 
       const posAttr = entry.geometry.getAttribute('position') as THREE.BufferAttribute;
+      const posArr = posAttr.array as Float32Array;
       if (shouldDeform) {
-        const def = deformFaceMesh(entry.feat, this.model, this.tolerances, state, visScale);
-        if (def.utilizationRatio > maxUtil) maxUtil = def.utilizationRatio;
-        posAttr.array.set(def.positions);
+        const def = deformFaceMesh(
+          entry.feat,
+          this.model,
+          this.tolerances,
+          state,
+          visScale,
+          assoc,
+          this.datums,
+        );
+        if (!def.isFreeDeform && def.utilizationRatio > maxUtil) {
+          maxUtil = def.utilizationRatio;
+        }
+        posArr.set(def.positions);
         entry.isDeformed = true;
+        if (def.floatingOrigin || def.floatingAxis) {
+          floatingFrames.set(entry.feat.id, {
+            origin: def.floatingOrigin,
+            axis: def.floatingAxis,
+          });
+        }
       } else {
-        posAttr.array.set(entry.basePositions);
+        posArr.set(entry.basePositions);
         entry.isDeformed = false;
       }
       posAttr.needsUpdate = true;
       entry.geometry.computeVertexNormals();
-      entry.geometry.computeBoundingSphere();
 
-      // Update silhouette/feature edge segments only when this face actually changed
-      if (entry.edges) {
-        entry.edges.geometry.dispose();
-        entry.edges.geometry = new THREE.EdgesGeometry(entry.geometry, 22);
+      // Zero-allocation in-place CAD boundary edge update (60 FPS even on 125-face assemblies!)
+      if (entry.edges && entry.edgeVertexPairs.length > 0) {
+        const edgeAttr = entry.edges.geometry.getAttribute('position') as THREE.BufferAttribute;
+        const edgeArr = edgeAttr.array as Float32Array;
+        const pairs = entry.edgeVertexPairs;
+        for (let k = 0; k < pairs.length; k++) {
+          const vi = pairs[k] * 3;
+          const ei = k * 3;
+          edgeArr[ei] = posArr[vi];
+          edgeArr[ei + 1] = posArr[vi + 1];
+          edgeArr[ei + 2] = posArr[vi + 2];
+        }
+        edgeAttr.needsUpdate = true;
       }
     }
     this.lastDeformMaxUtil = maxUtil;
 
-    // 2. Rebuild derived centerlines (DIN ISO 128-24 red dash-dot)
+    // =========================================================================
+    // STAGE 2B: Rebuild derived centerlines (coupled to DRF & live deformation)
+    // =========================================================================
     disposeGroup(this.centerlineGroup);
     if (state.showCenterlines) {
       const markerGeo = new THREE.SphereGeometry(Math.max(0.35, this.model.diag * 0.0085), 10, 10);
@@ -876,22 +1015,41 @@ export class ThreeViewport {
         const isHov = feat.id === this.hoveredId;
         const isDrop = feat.id === this.dropTargetId;
 
-        const pts: THREE.Vector3[] = [];
-        const steps = 28;
-        for (let k = 0; k <= steps; k++) {
-          const s = feat.axialMin - pad + (k / steps) * (len + 2 * pad);
-          const sClamped = clamp(s, feat.axialMin, feat.axialMax);
+        const coreSteps = 24;
+        const corePts: Vec3[] = [];
+        for (let k = 0; k <= coreSteps; k++) {
+          const s = feat.axialMin + (k / coreSteps) * len;
           const res = state.enabled
-            ? evaluateDeformedAxisPoint(feat, sClamped, this.model, this.tolerances, state, visScale).point
-            : vAdd(feat.origin, vScale(feat.axis, sClamped));
-          const extra = s - sClamped;
-          const p = vAdd(extra !== 0 ? vAdd(res, vScale(feat.axis, extra)) : res, partOff);
-          pts.push(new THREE.Vector3(p[0], p[1], p[2]));
+            ? evaluateDeformedAxisPoint(
+                feat,
+                s,
+                this.model,
+                this.tolerances,
+                state,
+                visScale,
+                assoc,
+                this.datums,
+              ).point
+            : vAdd(feat.origin, vScale(feat.axis, s));
+          corePts.push(res);
         }
+
+        // Extend centerline smoothly along deformed end tangents
+        const pFirst = corePts[0];
+        const pLast = corePts[corePts.length - 1];
+        const tanStart = vUnit(vSub(corePts[Math.min(2, corePts.length - 1)], pFirst));
+        const tanEnd = vUnit(vSub(pLast, corePts[Math.max(0, corePts.length - 3)]));
+        const extStart = vSub(pFirst, vScale(tanStart, pad));
+        const extEnd = vAdd(pLast, vScale(tanEnd, pad));
+
+        const allPts = [extStart, ...corePts, extEnd].map((pt) => {
+          const sp = vAdd(pt, partOff);
+          return new THREE.Vector3(sp[0], sp[1], sp[2]);
+        });
 
         const baseAxisHex = this.getPartDerivedHex(feat.partName);
         const axisHex = isDrop ? 0x06b6d4 : isSel ? 0xf97316 : isHov ? 0x38bdf8 : baseAxisHex;
-        const lineGeo = new THREE.BufferGeometry().setFromPoints(pts);
+        const lineGeo = new THREE.BufferGeometry().setFromPoints(allPts);
         const lineMat = new THREE.LineDashedMaterial({
           color: axisHex,
           dashSize: Math.max(1.2, len * 0.09),
@@ -906,12 +1064,11 @@ export class ThreeViewport {
         line.renderOrder = 20;
         this.centerlineGroup.add(line);
 
-        // End cross-markers for clear clickability
         const markerMat = new THREE.MeshBasicMaterial({
           color: axisHex,
           depthTest: false,
         });
-        for (const endPt of [pts[0], pts[pts.length - 1]]) {
+        for (const endPt of [allPts[0], allPts[allPts.length - 1]]) {
           const dot = new THREE.Mesh(markerGeo.clone(), markerMat);
           dot.userData = { featureId: feat.id, partName: feat.partName };
           dot.position.copy(endPt);
@@ -922,7 +1079,9 @@ export class ThreeViewport {
       markerGeo.dispose();
     }
 
-    // 3. Rebuild Individual 3D Tolerance Zones
+    // =========================================================================
+    // STAGE 2C: Rebuild Individual 3D Tolerance Zones (COUPLED TO LIVE DRF!)
+    // =========================================================================
     disposeGroup(this.zoneGroup);
     if (state.showZones) {
       for (const tol of this.tolerances) {
@@ -934,13 +1093,21 @@ export class ThreeViewport {
         const halfVisual = Math.max(0.15, 0.5 * tol.valueMm * visScale);
 
         if (feat.type === 'plane') {
+          const zf = resolveToleranceZoneFrame(
+            tol.type,
+            tol.datums,
+            feat,
+            this.model,
+            state.enabled ? assoc : null,
+            state.enabled ? floatingFrames.get(feat.id) : null,
+          );
           for (const sign of [-1, 1]) {
-            const center = vAdd(feat.origin, vScale(feat.axis, sign * halfVisual));
+            const center = vAdd(zf.origin, vScale(zf.axis, sign * halfVisual));
             this.addPlaneZonePlate(
               this.zoneGroup,
               feat,
               center,
-              feat.axis,
+              zf.axis,
               feat.radius ?? 10,
               0.12,
               col,
@@ -948,13 +1115,23 @@ export class ThreeViewport {
               0.14,
               10,
               partOff,
+              zf.rotateDir,
             );
           }
         } else if (feat.type === 'cylinder' && tol.type === 'cylindricity') {
           const R = feat.radius ?? 10;
           const len = Math.max(1, feat.axialMax - feat.axialMin);
-          const mid = vAdd(vAdd(feat.origin, vScale(feat.axis, 0.5 * (feat.axialMin + feat.axialMax))), partOff);
-          const orient = buildOrientationMatrix(feat.axis, mid);
+          const halfLen = 0.5 * len;
+          const zf = resolveToleranceZoneFrame(
+            'cylindricity',
+            [],
+            feat,
+            this.model,
+            state.enabled ? assoc : null,
+            state.enabled ? floatingFrames.get(feat.id) : null,
+          );
+          const mid = vAdd(zf.origin, partOff);
+          const orient = buildOrientationMatrix(zf.axis, mid);
           for (const rr of [Math.max(0.4, R - halfVisual), R + halfVisual]) {
             const cGeo = new THREE.CylinderGeometry(rr, rr, len, 40, 1, true);
             const cMat = new THREE.MeshBasicMaterial({
@@ -969,18 +1146,27 @@ export class ThreeViewport {
             cMesh.renderOrder = 10;
             this.zoneGroup.add(cMesh);
 
-            this.addContourRing(this.zoneGroup, vAdd(vAdd(feat.origin, vScale(feat.axis, feat.axialMin)), partOff), feat.axis, rr, col, true);
-            this.addContourRing(this.zoneGroup, vAdd(vAdd(feat.origin, vScale(feat.axis, feat.axialMax)), partOff), feat.axis, rr, col, true);
+            this.addContourRing(this.zoneGroup, vAdd(mid, vScale(zf.axis, -halfLen)), zf.axis, rr, col, true);
+            this.addContourRing(this.zoneGroup, vAdd(mid, vScale(zf.axis, halfLen)), zf.axis, rr, col, true);
           }
         } else if (feat.type === 'cylinder' || feat.type === 'axis') {
-          // Cylindrical axis tolerance zone ⌀t
+          // Cylindrical axis tolerance zone ⌀t — coupled to moving Prüfplatte A / Ersatzachse B / DRF!
           const cyl =
             feat.type === 'axis' && feat.parentId
               ? this.model.features.find((f) => f.id === feat.parentId) ?? feat
               : feat;
           const len = Math.max(1, cyl.axialMax - cyl.axialMin);
-          const mid = vAdd(vAdd(cyl.origin, vScale(cyl.axis, 0.5 * (cyl.axialMin + cyl.axialMax))), partOff);
-          const orient = buildOrientationMatrix(cyl.axis, mid);
+          const halfLen = 0.5 * len;
+          const zf = resolveToleranceZoneFrame(
+            tol.type,
+            tol.datums,
+            cyl,
+            this.model,
+            state.enabled ? assoc : null,
+            state.enabled ? floatingFrames.get(cyl.id) : null,
+          );
+          const mid = vAdd(zf.origin, partOff);
+          const orient = buildOrientationMatrix(zf.axis, mid);
           const zRad = Math.min((cyl.radius ?? 10) * 0.85, Math.max(0.25, halfVisual));
 
           const cGeo = new THREE.CylinderGeometry(zRad, zRad, len, 32, 1, true);
@@ -996,13 +1182,22 @@ export class ThreeViewport {
           cMesh.renderOrder = 12;
           this.zoneGroup.add(cMesh);
 
-          this.addContourRing(this.zoneGroup, vAdd(vAdd(cyl.origin, vScale(cyl.axis, cyl.axialMin)), partOff), cyl.axis, zRad, col, false);
-          this.addContourRing(this.zoneGroup, vAdd(vAdd(cyl.origin, vScale(cyl.axis, cyl.axialMax)), partOff), cyl.axis, zRad, col, false);
+          this.addContourRing(this.zoneGroup, vAdd(mid, vScale(zf.axis, -halfLen)), zf.axis, zRad, col, false);
+          this.addContourRing(this.zoneGroup, vAdd(mid, vScale(zf.axis, halfLen)), zf.axis, zRad, col, false);
         } else if (feat.type === 'cone') {
-          // Conical frustum tolerance shells (offset normal to cone wall by ±halfVisual)
+          // Conical frustum tolerance shells coupled to live DRF!
           const len = Math.max(0.5, feat.axialMax - feat.axialMin);
-          const mid = vAdd(vAdd(feat.origin, vScale(feat.axis, 0.5 * (feat.axialMin + feat.axialMax))), partOff);
-          const orient = buildOrientationMatrix(feat.axis, mid);
+          const halfLen = 0.5 * len;
+          const zf = resolveToleranceZoneFrame(
+            tol.type,
+            tol.datums,
+            feat,
+            this.model,
+            state.enabled ? assoc : null,
+            state.enabled ? floatingFrames.get(feat.id) : null,
+          );
+          const mid = vAdd(zf.origin, partOff);
+          const orient = buildOrientationMatrix(zf.axis, mid);
           let rBotSum = 0, rBotCnt = 0, rTopSum = 0, rTopCnt = 0;
           if (feat.mesh) {
             const p = feat.mesh.positions;
@@ -1038,13 +1233,20 @@ export class ThreeViewport {
             coneMesh.applyMatrix4(orient);
             coneMesh.renderOrder = 11;
             this.zoneGroup.add(coneMesh);
-            this.addContourRing(this.zoneGroup, vAdd(vAdd(feat.origin, vScale(feat.axis, feat.axialMin)), partOff), feat.axis, rb, col, true);
-            this.addContourRing(this.zoneGroup, vAdd(vAdd(feat.origin, vScale(feat.axis, feat.axialMax)), partOff), feat.axis, rt, col, true);
+            this.addContourRing(this.zoneGroup, vAdd(mid, vScale(zf.axis, -halfLen)), zf.axis, rb, col, true);
+            this.addContourRing(this.zoneGroup, vAdd(mid, vScale(zf.axis, halfLen)), zf.axis, rt, col, true);
           }
         } else if (feat.type === 'sphere') {
-          // Spherical tolerance zone S⌀t centered on nominal sphere center
+          const zf = resolveToleranceZoneFrame(
+            tol.type,
+            tol.datums,
+            feat,
+            this.model,
+            state.enabled ? assoc : null,
+            state.enabled ? floatingFrames.get(feat.id) : null,
+          );
           const zRad = Math.min((feat.radius ?? 8) * 0.85, Math.max(0.25, halfVisual));
-          const sOrig = vAdd(feat.origin, partOff);
+          const sOrig = vAdd(zf.origin, partOff);
           const sphMesh = new THREE.Mesh(
             new THREE.SphereGeometry(zRad, 24, 18),
             new THREE.MeshBasicMaterial({
@@ -1064,7 +1266,9 @@ export class ThreeViewport {
       }
     }
 
-    // 4. Rebuild Combined 3D Tolerance Envelope (∑ Kombinierte Zone – Cobalt Blue + Luminous Cyan!)
+    // =========================================================================
+    // STAGE 2D: Rebuild Combined 3D Tolerance Envelope (∑ Kombinierte Zone)
+    // =========================================================================
     disposeGroup(this.combinedGroup);
     this.lastEnvelope = computeCombinedEnvelope(
       this.model,
@@ -1081,29 +1285,53 @@ export class ThreeViewport {
         const envFillCol = new THREE.Color(0x2563eb);
         const envEdgeCol = new THREE.Color(0x38bdf8);
 
+        const targetGeomFeat =
+          targetFeat.type === 'axis' && targetFeat.parentId
+            ? this.model.features.find((f) => f.id === targetFeat.parentId) ?? targetFeat
+            : targetFeat;
+        const targetLim = getFeatureLimits(targetFeat, this.model, this.tolerances, state, this.datums);
+        const envKind =
+          targetLim.governingKind === 'location'
+            ? 'location'
+            : env.datumChain.length > 0
+              ? 'orientation'
+              : 'form';
+        const envDatums =
+          targetLim.governingRefDatums.length > 0 ? targetLim.governingRefDatums : env.datumChain;
+        const envZf = resolveToleranceZoneFrame(
+          envKind,
+          envDatums,
+          targetGeomFeat,
+          this.model,
+          state.enabled ? assoc : null,
+          state.enabled ? floatingFrames.get(targetGeomFeat.id) : null,
+        );
+
         if (!env.isAxisEnvelope) {
           const halfV = Math.max(0.22, env.maxHalfWidthMm * visScale);
           for (const sign of [-1, 1]) {
-            const center = vAdd(env.nominalOrigin, vScale(env.nominalAxis, sign * halfV));
+            const center = vAdd(envZf.origin, vScale(envZf.axis, sign * halfV));
             this.addPlaneZonePlate(
               this.combinedGroup,
-              targetFeat,
+              targetGeomFeat,
               center,
-              env.nominalAxis,
+              envZf.axis,
               env.radius,
-              0.20,
+              0.2,
               envFillCol,
               envEdgeCol,
               0.13,
               14,
               partOff,
+              envZf.rotateDir,
             );
           }
         } else {
-          // True 3D Conical Frustum Envelope showing datum-rocking flare!
+          // True 3D Conical Frustum Envelope coupled to live moving DRF!
           const len = Math.max(1, env.axialMax - env.axialMin);
-          const mid = vAdd(vAdd(env.nominalOrigin, vScale(env.nominalAxis, 0.5 * (env.axialMin + env.axialMax))), partOff);
-          const orient = buildOrientationMatrix(env.nominalAxis, mid);
+          const halfLen = 0.5 * len;
+          const mid = vAdd(envZf.origin, partOff);
+          const orient = buildOrientationMatrix(envZf.axis, mid);
           const maxR = Math.max(2.5, env.radius * 0.92);
           const rBase = Math.min(maxR, Math.max(0.32, env.baseHalfWidthMm * visScale));
           const rTop = Math.min(maxR, Math.max(0.32, env.topHalfWidthMm * visScale));
@@ -1121,19 +1349,17 @@ export class ThreeViewport {
           frustumMesh.renderOrder = 14;
           this.combinedGroup.add(frustumMesh);
 
-          this.addContourRing(this.combinedGroup, vAdd(vAdd(env.nominalOrigin, vScale(env.nominalAxis, env.axialMin)), partOff), env.nominalAxis, rBase, envEdgeCol, true);
-          this.addContourRing(this.combinedGroup, vAdd(vAdd(env.nominalOrigin, vScale(env.nominalAxis, env.axialMax)), partOff), env.nominalAxis, rTop, envEdgeCol, true);
-          this.addContourRing(this.combinedGroup, mid, env.nominalAxis, 0.5 * (rBase + rTop), envEdgeCol, true);
+          this.addContourRing(this.combinedGroup, vAdd(mid, vScale(envZf.axis, -halfLen)), envZf.axis, rBase, envEdgeCol, true);
+          this.addContourRing(this.combinedGroup, vAdd(mid, vScale(envZf.axis, halfLen)), envZf.axis, rTop, envEdgeCol, true);
+          this.addContourRing(this.combinedGroup, mid, envZf.axis, 0.5 * (rBase + rTop), envEdgeCol, true);
         }
       }
     }
 
-    // 5. Rebuild DIN EN ISO 5459 Associated Datum Planes & Axes (◫ Bezugs-Ersatz)
+    // =========================================================================
+    // STAGE 2E: Render DIN EN ISO 5459 Associated Datum Planes & Axes (◫ Bezugs-Ersatz)
+    // =========================================================================
     disposeGroup(this.assocDatumGroup);
-    const assoc = computeAllAssociatedDatums(this.model, this.datums, this.tolerances, state, visScale);
-    this.lastAssocPlanes = assoc.planes;
-    this.lastAssocAxes = assoc.axes;
-
     if (state.showAssocDatums) {
       const plateCol = new THREE.Color(0x10b981);
       const gridCol = new THREE.Color(0x34d399);
@@ -1143,7 +1369,21 @@ export class ThreeViewport {
         const datumFeat = this.model.features.find((f) => f.id === ap.featId);
         if (datumFeat && this.getPartMode(datumFeat.partName) === 'hidden') continue;
         const partOff = datumFeat ? this.getPartOffset(datumFeat.partName) : ([0, 0, 0] as Vec3);
-        const shape = computePlane2DShape(datumFeat, ap.origin, ap.e1, ap.e2, ap.radius);
+
+        // Align rectangular Prüfplatte grid with the CAD face's nominal edges rotated cleanly onto ap.normal
+        let pe1 = ap.e1;
+        let pe2 = ap.e2;
+        let shape: Plane2DShape;
+        if (datumFeat && datumFeat.type === 'plane') {
+          const n0 = vUnit(datumFeat.axis);
+          const [e1_0, e2_0] = orthoBasis(n0);
+          shape = computePlane2DShape(datumFeat, datumFeat.origin, e1_0, e2_0, ap.radius);
+          pe1 = vUnit(rotateVectorBetween(e1_0, n0, ap.normal));
+          pe2 = vUnit(rotateVectorBetween(e2_0, n0, ap.normal));
+        } else {
+          shape = computePlane2DShape(datumFeat, ap.origin, pe1, pe2, ap.radius);
+        }
+
         const drawOrigin = vAdd(ap.origin, partOff);
         const w = Math.max(2, shape.uMax - shape.uMin);
         const h = Math.max(2, shape.vMax - shape.vMin);
@@ -1155,10 +1395,10 @@ export class ThreeViewport {
         const v0 = shape.isCircular ? -ap.radius - pad : shape.vMin - pad;
         const v1 = shape.isCircular ? ap.radius + pad : shape.vMax + pad;
 
-        const c0 = vAdd(drawOrigin, vAdd(vScale(ap.e1, u0), vScale(ap.e2, v0)));
-        const c1 = vAdd(drawOrigin, vAdd(vScale(ap.e1, u1), vScale(ap.e2, v0)));
-        const c2 = vAdd(drawOrigin, vAdd(vScale(ap.e1, u1), vScale(ap.e2, v1)));
-        const c3 = vAdd(drawOrigin, vAdd(vScale(ap.e1, u0), vScale(ap.e2, v1)));
+        const c0 = vAdd(drawOrigin, vAdd(vScale(pe1, u0), vScale(pe2, v0)));
+        const c1 = vAdd(drawOrigin, vAdd(vScale(pe1, u1), vScale(pe2, v0)));
+        const c2 = vAdd(drawOrigin, vAdd(vScale(pe1, u1), vScale(pe2, v1)));
+        const c3 = vAdd(drawOrigin, vAdd(vScale(pe1, u0), vScale(pe2, v1)));
 
         const quadGeo = new THREE.BufferGeometry();
         quadGeo.setAttribute(
@@ -1184,10 +1424,10 @@ export class ThreeViewport {
           const frac = i / gridN;
           const u = u0 + frac * (u1 - u0);
           const v = v0 + frac * (v1 - v0);
-          const a0 = vAdd(drawOrigin, vAdd(vScale(ap.e1, u), vScale(ap.e2, v0)));
-          const a1 = vAdd(drawOrigin, vAdd(vScale(ap.e1, u), vScale(ap.e2, v1)));
-          const b0 = vAdd(drawOrigin, vAdd(vScale(ap.e1, u0), vScale(ap.e2, v)));
-          const b1 = vAdd(drawOrigin, vAdd(vScale(ap.e1, u1), vScale(ap.e2, v)));
+          const a0 = vAdd(drawOrigin, vAdd(vScale(pe1, u), vScale(pe2, v0)));
+          const a1 = vAdd(drawOrigin, vAdd(vScale(pe1, u), vScale(pe2, v1)));
+          const b0 = vAdd(drawOrigin, vAdd(vScale(pe1, u0), vScale(pe2, v)));
+          const b1 = vAdd(drawOrigin, vAdd(vScale(pe1, u1), vScale(pe2, v)));
           gridPts.push(
             new THREE.Vector3(...a0),
             new THREE.Vector3(...a1),
@@ -1202,7 +1442,7 @@ export class ThreeViewport {
         gridLines.renderOrder = 16;
         this.assocDatumGroup.add(gridLines);
 
-        // 3 Gold Contact Peak Spheres (ISO 5459 tripod contact points – smaller & user-scalable!)
+        // Gold Contact Peak Spheres (ISO 5459: 3-point primary / 2-point secondary / 1-point tertiary!)
         const dotScale = clamp(state.contactPointScale ?? 1.0, 0.35, 2.5);
         const dotGeo = new THREE.SphereGeometry(
           Math.max(0.24, this.model.diag * 0.0062) * dotScale,

@@ -59,6 +59,23 @@ export function rotateAroundAxis(v: Vec3, k: Vec3, theta: number): Vec3 {
   ];
 }
 
+/** Apply the exact shortest-arc 3D rotation mapping `fromUnit` onto `toUnit` to vector `w`. */
+export function rotateVectorBetween(w: Vec3, fromUnit: Vec3, toUnit: Vec3): Vec3 {
+  const a = vUnit(fromUnit);
+  const b = vUnit(toUnit);
+  const c = clamp(vDot(a, b), -1, 1);
+  if (c > 1 - 1e-10) return [w[0], w[1], w[2]];
+  const cross = vCross(a, b);
+  const s = vNorm(cross);
+  if (s < 1e-10) {
+    const [e1] = orthoBasis(a);
+    return rotateAroundAxis(w, e1, Math.PI);
+  }
+  const k: Vec3 = [cross[0] / s, cross[1] / s, cross[2] / s];
+  const angle = Math.atan2(s, c);
+  return rotateAroundAxis(w, k, angle);
+}
+
 /** Rotate 3D point `pt` around `pivot` by local small angles `(tx, ty)` about `(e1, e2)`. */
 export function rotatePointInBasis(
   pt: Vec3,

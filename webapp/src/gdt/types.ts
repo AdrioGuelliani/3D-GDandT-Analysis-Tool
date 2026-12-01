@@ -103,6 +103,11 @@ export interface DeformState {
   showProbe: boolean;
   /** Visual size multiplier for ISO 5459 contact-point spheres (default 1.0). */
   contactPointScale?: number;
+  /**
+   * Free general geometric deviation (ISO 2768 / ISO 22081 Allgemeinabweichung) in mm
+   * applied to untoleranced features & unconstrained DOFs (default 0.10 mm; 0 = rigid).
+   */
+  generalDevMm?: number;
 }
 
 export interface AssociatedPlaneDatum {
@@ -129,6 +134,25 @@ export interface AssociatedAxisDatum {
   isInternal: boolean;
   maxDeviationMm: number;
   tiltDeg: number;
+}
+
+/** Real-time associated Datum Reference Frame (ISO 5459) computed from the live deformed datum features. */
+export interface AssocDrfContext {
+  planes: AssociatedPlaneDatum[];
+  axes: AssociatedAxisDatum[];
+  planesByLabel: Partial<Record<DatumLabel, AssociatedPlaneDatum>>;
+  axesByLabel: Partial<Record<DatumLabel, AssociatedAxisDatum>>;
+  datums: DatumMap;
+}
+
+/** Rigid 3D orientation & anchor frame of a tolerance zone coupled to its live associated DRF (or floating form frame). */
+export interface ToleranceZoneFrame {
+  origin: Vec3;
+  axis: Vec3;
+  coupledToDatum: boolean;
+  usedDatums: DatumLabel[];
+  rotateDir: (v: Vec3) => Vec3;
+  mapPoint: (p: Vec3) => Vec3;
 }
 
 export interface SdtHistogramBin {
