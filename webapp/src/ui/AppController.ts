@@ -11,6 +11,9 @@ import {
 } from '../gdt/assemblyChain';
 import { computeCombinedEnvelope } from '../gdt/combinedEnvelope';
 import {
+  DATUM_ASSOC_META,
+  DATUM_ASSOC_ORDER,
+  formatDatumRef,
   formatDinDecimal,
   formatUm,
   htmlEditableFcfFrame,
@@ -28,21 +31,25 @@ import {
   validateTolerance,
 } from '../gdt/dofValidator';
 import { runSdtSimulation } from '../gdt/sdtSolver';
-import type {
-  AssemblyChainReport,
-  AssemblyClosingSpec,
-  AssemblyMate,
-  AssemblyViewState,
-  ClosingDirection,
-  DatumLabel,
-  DatumMap,
-  DeformState,
-  MateType,
-  PartDisplayMode,
-  SdtHistogramBin,
-  SdtReport,
-  ToleranceSpec,
-  ToleranceType,
+import {
+  createDefaultDatumAssociations,
+  DEFAULT_DATUM_ASSOCIATION,
+  type AssemblyChainReport,
+  type AssemblyClosingSpec,
+  type AssemblyMate,
+  type AssemblyViewState,
+  type ClosingDirection,
+  type DatumAssociationMap,
+  type DatumAssociationType,
+  type DatumLabel,
+  type DatumMap,
+  type DeformState,
+  type MateType,
+  type PartDisplayMode,
+  type SdtHistogramBin,
+  type SdtReport,
+  type ToleranceSpec,
+  type ToleranceType,
 } from '../gdt/types';
 import {
   cloneProjectRecord,
@@ -50,6 +57,7 @@ import {
   deleteProject,
   deserializeProjectFromJson,
   listProjects,
+  sanitizeDatumAssociations,
   type SavedProject,
   saveProject,
   serializeProjectToJson,
@@ -67,6 +75,7 @@ export class AppController {
   private viewport: ThreeViewport;
   private model: CadModel;
   private datums: DatumMap = { A: null, B: null, C: null };
+  private datumAssociations: DatumAssociationMap = createDefaultDatumAssociations();
   private tolerances: ToleranceSpec[] = [];
   private selectedId: string | null = null;
   private nextTolId = 1;
@@ -260,6 +269,7 @@ export class AppController {
     this.activeProjectId = null;
     this.activeBuiltinKey = presetKey ?? null;
     this.datums = { A: null, B: null, C: null };
+    this.datumAssociations = createDefaultDatumAssociations();
     this.tolerances = [];
     this.nextTolId = 1;
     this.envelopeTargetOverride = null;
@@ -353,6 +363,7 @@ export class AppController {
     this.activeProjectId = proj.id;
     this.activeBuiltinKey = null;
     this.datums = { ...proj.datums };
+    this.datumAssociations = sanitizeDatumAssociations(proj.datumAssociations);
     this.tolerances = proj.tolerances.map((t) => ({ ...t, datums: [...t.datums] }));
     const maxTid = this.tolerances.reduce((acc, t) => {
       const m = /^T(\d+)$/.exec(t.id);
@@ -417,6 +428,7 @@ export class AppController {
       updatedAt: now,
       model: { ...this.model, name },
       datums: { ...this.datums },
+      datumAssociations: { ...this.datumAssociations },
       tolerances: this.tolerances.map((t) => ({ ...t, datums: [...t.datums] })),
       assemblyMates: this.assemblyMates.map((m) => ({ ...m })),
       assemblyClosing: this.assemblyClosing ? { ...this.assemblyClosing } : null,
@@ -579,6 +591,7 @@ export class AppController {
 
     this.viewport.syncState({
       datums: this.datums,
+      datumAssociations: this.datumAssociations,
       tolerances: this.tolerances,
       deformState: this.deform,
       selectedId: this.selectedId,
@@ -831,14 +844,31 @@ export class AppController {
       const lines: string[] = [];
       for (const ap of tel.assocPlanes) {
         const ptWord = ap.contactPoints.length === 1 ? 'Hochpunkt' : 'Hochpunkte';
-        lines.push(
-          `<div><strong>◫ Bezug ${ap.label} (${ap.featId})</strong>: Prüfplatte berührt ${ap.contactPoints.length} ${ptWord} · Kippung ${formatDinDecimal(ap.tiltDeg, 3)}° · Max. Spalt ${formatUm(ap.maxGapMm)}</div>`,
-        );
+        if (ap.association === 'GM') {
+          const maxDev = Math.max(ap.maxGapMm, ap.maxPenetrationMm);
+          lines.push(
+            `<div><strong>◫ Bezug ${ap.label}[GM] (${ap.featId})</strong>: KMG-Ausgleichsebene (ohne Kontakt) · Kippung ${formatDinDecimal(ap.tiltDeg, 3)}° · Abw. ±${formatUm(maxDev)}</div>`,
+          );
+        } else if (ap.association === 'GE') {
+          lines.push(
+            `<div><strong>◫ Bezug ${ap.label}[GE] (${ap.featId})</strong>: Gauß außen (ISO 2024) · ${ap.contactPoints.length} ${ptWord} · Kippung ${formatDinDecimal(ap.tiltDeg, 3)}° · Max. Spalt ${formatUm(ap.maxGapMm)}</div>`,
+          );
+        } else {
+          lines.push(
+            `<div><strong>◫ Bezug ${ap.label}[CE] (${ap.featId})</strong>: Prüfplatte berührt ${ap.contactPoints.length} ${ptWord} · Kippung ${formatDinDecimal(ap.tiltDeg, 3)}° · Max. Spalt ${formatUm(ap.maxGapMm)}</div>`,
+          );
+        }
       }
       for (const aa of tel.assocAxes) {
-        const kind = aa.isInternal ? 'Pferchzylinder' : 'Hüllzylinder';
+        const baseKind = aa.isInternal ? 'Pferchzylinder' : 'Hüllzylinder';
+        const kind =
+          aa.association === 'GM'
+            ? 'KMG-Gauß-Zylinder (Ausgleichsachse)'
+            : aa.association === 'GE'
+              ? `Gauß-${baseKind} (ISO 2024)`
+              : `${baseKind} + ideale Bezugsachse`;
         lines.push(
-          `<div><strong>◫ Bezug ${aa.label} (${aa.featId})</strong>: ${kind} + ideale Bezugsachse · Abweichung ${formatUm(aa.maxDeviationMm)}</div>`,
+          `<div><strong>◫ Bezug ${aa.label}[${aa.association}] (${aa.featId})</strong>: ${kind} · Abweichung ${formatUm(aa.maxDeviationMm)}</div>`,
         );
       }
       assocEl.innerHTML = `<div class="alert-box alert-info">${lines.join('')}</div>`;
@@ -856,13 +886,30 @@ export class AppController {
       .map((lbl) => {
         const fid = this.datums[lbl];
         const feat = fid ? this.model.features.find((f) => f.id === fid) : null;
+        const assoc = this.datumAssociations[lbl] ?? DEFAULT_DATUM_ASSOCIATION;
+        const assocMeta = DATUM_ASSOC_META[assoc];
+        const assocRow = feat
+          ? `<div class="drf-assoc-row">`
+            + `<span class="drf-assoc-label ${assoc === 'GM' ? 'is-gm' : ''}" title="${escapeHtml(assocMeta.description)}">${escapeHtml(assocMeta.compactDe)}</span>`
+            + `<div class="assoc-seg" role="group" aria-label="ISO 5459 Assoziation für Bezug ${lbl}">`
+            + DATUM_ASSOC_ORDER.map((code) => {
+                const m = DATUM_ASSOC_META[code];
+                const isAct = assoc === code;
+                const actCls = isAct ? (code === 'GM' ? ' active-gm' : ' active') : '';
+                return `<button type="button" class="assoc-seg-btn${actCls}" data-assoc-datum="${lbl}" data-assoc-mode="${code}" title="${escapeHtml(`${m.shortLabel} ${m.nameDe} (${m.normRef}): ${m.description}`)}">${m.shortLabel}</button>`;
+              }).join('')
+            + `</div></div>`
+          : '';
         return `<div class="drf-slot">`
+          + `<div class="drf-slot-main">`
           + `<span class="drf-drag-chip" draggable="true" data-drag-datum="${lbl}" title="Auf 3D-Fläche oder Baum ziehen, um Bezug ${lbl} zuzuweisen">${svgDatumBadge(lbl, !!feat)}</span>`
           + `<span class="drf-slot-val ${feat ? '' : 'empty'}" title="${feat ? escapeHtml(feat.name) : 'Noch nicht zugewiesen'}">${feat ? escapeHtml(feat.name) : 'Nicht zugewiesen'}</span>`
           + `<button type="button" class="btn btn-sm" data-assign-datum="${lbl}" title="Aktuell ausgewähltes Element als Bezug ${lbl} setzen">← Wahl</button>`
           + (feat
             ? `<button type="button" class="panel-head-btn" data-clear-datum="${lbl}" title="Bezug ${lbl} entfernen">×</button>`
             : '')
+          + `</div>`
+          + assocRow
           + `</div>`;
       })
       .join('');
@@ -894,6 +941,14 @@ export class AppController {
       btn.addEventListener('click', () => {
         const lbl = btn.dataset.clearDatum as DatumLabel;
         this.assignDatum(lbl, null);
+      });
+    });
+
+    slotsEl.querySelectorAll<HTMLButtonElement>('[data-assoc-datum]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const lbl = btn.dataset.assocDatum as DatumLabel;
+        const mode = btn.dataset.assocMode as DatumAssociationType;
+        this.setDatumAssociation(lbl, mode);
       });
     });
 
@@ -933,6 +988,14 @@ export class AppController {
     });
   }
 
+  private setDatumAssociation(label: DatumLabel, assoc: DatumAssociationType): void {
+    if (this.datumAssociations[label] === assoc) return;
+    this.datumAssociations[label] = assoc;
+    const meta = DATUM_ASSOC_META[assoc];
+    this.showToast(`Bezug ${label} → ${meta.shortLabel} ${meta.nameDe}`);
+    this.refreshAll(true);
+  }
+
   private assignDatum(label: DatumLabel, featId: string | null): void {
     if (featId) {
       const feat = this.model.features.find((f) => f.id === featId);
@@ -951,8 +1014,11 @@ export class AppController {
           || (ofeat && (ofeat.parentId === featId || feat.parentId === oid))
         ) {
           this.datums[other] = null;
+          this.datumAssociations[other] = DEFAULT_DATUM_ASSOCIATION;
         }
       }
+    } else {
+      this.datumAssociations[label] = DEFAULT_DATUM_ASSOCIATION;
     }
     this.datums[label] = featId;
     this.syncEditorToSelection();
@@ -1009,7 +1075,8 @@ export class AppController {
         const assigned = !!this.datums[lbl];
         const active = !isForm && this.editorDrf.includes(lbl);
         const disabled = isForm || !assigned;
-        return `<button type="button" class="drf-pick-btn ${active ? 'active' : ''}" data-drf-lbl="${lbl}" ${disabled ? 'disabled' : ''} title="${assigned ? `Bezug ${lbl} (${this.datums[lbl]})` : `Bezug ${lbl} ist nicht belegt`}">${lbl}</button>`;
+        const refLbl = formatDatumRef(lbl, this.datumAssociations);
+        return `<button type="button" class="drf-pick-btn ${active ? 'active' : ''}" data-drf-lbl="${lbl}" ${disabled ? 'disabled' : ''} title="${assigned ? `Bezug ${refLbl} (${this.datums[lbl]})` : `Bezug ${lbl} ist nicht belegt`}">${refLbl}</button>`;
       })
       .join('');
 
@@ -1049,7 +1116,7 @@ export class AppController {
 
         return `<div class="tol-row ${tol.active ? '' : 'inactive'}" data-tol-row="${tol.id}">`
           + `<div class="tol-row-top">`
-          + htmlEditableFcfFrame(tol, this.model)
+          + htmlEditableFcfFrame(tol, this.model, this.datumAssociations)
           + `<div class="tol-row-actions">`
           + `<button type="button" class="panel-head-btn" data-toggle-tol="${tol.id}" title="${tol.active ? 'Ausblenden' : 'Aktivieren'}">${tol.active ? '👁' : '○'}</button>`
           + `<button type="button" class="panel-head-btn" data-del-tol="${tol.id}" title="Toleranz löschen">×</button>`
@@ -1154,7 +1221,8 @@ export class AppController {
           .map((lbl) => {
             const assigned = !!this.datums[lbl];
             const active = tol.datums.includes(lbl);
-            return `<button type="button" class="drf-pick-btn ${active ? 'active' : ''}" data-pop-d="${lbl}" ${assigned ? '' : 'disabled'}>${lbl}</button>`;
+            const refLbl = formatDatumRef(lbl, this.datumAssociations);
+            return `<button type="button" class="drf-pick-btn ${active ? 'active' : ''}" data-pop-d="${lbl}" ${assigned ? '' : 'disabled'}>${refLbl}</button>`;
           })
           .join('')
         + `</div>`
@@ -1710,7 +1778,21 @@ export class AppController {
           + `</div>`
         : '';
 
-    const datumBtns = `<div class="ctx-section-lbl"><span>Bezug (ISO 5459)</span><span class="ctx-section-hint">${currentDatum ? `Aktiv: ▲ ${currentDatum}` : 'Klick = setzen / lösen'}</span></div>`
+    const curDatumAssoc = currentDatum
+      ? (this.datumAssociations[currentDatum] ?? DEFAULT_DATUM_ASSOCIATION)
+      : null;
+    const ctxAssocRow = currentDatum && curDatumAssoc
+      ? `<div class="ctx-assoc-row" role="group" aria-label="Assoziationskriterium für Bezug ${currentDatum}">`
+        + DATUM_ASSOC_ORDER.map((code) => {
+            const m = DATUM_ASSOC_META[code];
+            const isAct = curDatumAssoc === code;
+            const actCls = isAct ? (code === 'GM' ? ' active-gm' : ' active') : '';
+            return `<button type="button" class="assoc-seg-btn${actCls}" data-ctx-assoc="${code}" title="${escapeHtml(`${m.shortLabel} ${m.nameDe} (${m.normRef}): ${m.description}`)}"><span>${m.shortLabel}</span><span class="assoc-sub">${escapeHtml(m.compactDe)}</span></button>`;
+          }).join('')
+        + `</div>`
+      : '';
+
+    const datumBtns = `<div class="ctx-section-lbl"><span>Bezug (ISO 5459)</span><span class="ctx-section-hint">${currentDatum ? `Aktiv: ▲ ${formatDatumRef(currentDatum, this.datumAssociations)}` : 'Klick = setzen / lösen'}</span></div>`
       + `<div class="ctx-datum-row">`
       + (['A', 'B', 'C'] as DatumLabel[])
         .map((lbl) => {
@@ -1727,7 +1809,8 @@ export class AppController {
       + (currentDatum
         ? `<button type="button" class="btn btn-sm ctx-clear-btn" data-ctx-datum-clear="${currentDatum}" title="Bezug ${currentDatum} entfernen">×</button>`
         : '')
-      + `</div>`;
+      + `</div>`
+      + ctxAssocRow;
 
     const activeTolsHtml = featTols.length > 0
       ? `<div class="ctx-section-lbl"><span>Vergeben auf ${escapeHtml(activeId)} (${featTols.length})</span><span class="ctx-section-hint">Wert / Bezug direkt ändern</span></div>`
@@ -1750,8 +1833,8 @@ export class AppController {
                       : isSelf
                         ? `Element ist selbst Bezug ${lbl}`
                         : active
-                          ? `Bezug ${lbl} aus Toleranz entfernen`
-                          : `Bezug ${lbl} (${this.datums[lbl]}) zuweisen`;
+                          ? `Bezug ${formatDatumRef(lbl, this.datumAssociations)} aus Toleranz entfernen`
+                          : `Bezug ${formatDatumRef(lbl, this.datumAssociations)} (${this.datums[lbl]}) zuweisen`;
                     return `<button type="button" class="ctx-mini-drf-btn ${active ? 'active' : ''}" data-ctx-edit-drf="${tol.id}" data-ctx-edit-lbl="${lbl}" ${disabled ? 'disabled' : ''} title="${escapeHtml(tip)}">${lbl}</button>`;
                   })
                   .join('')
@@ -1785,7 +1868,7 @@ export class AppController {
     const drfHint = !anyModelDatum
       ? 'noch kein Bezug im Modell'
       : this.ctxDrf.length > 0
-        ? this.ctxDrf.join(' | ')
+        ? this.ctxDrf.map((l) => formatDatumRef(l, this.datumAssociations)).join(' | ')
         : 'ohne Bezug';
     const ctxDrfRow = `<div class="ctx-section-lbl"><span>Bezug für Lagetoleranz (DRF)</span><span class="ctx-section-hint">${escapeHtml(drfHint)}</span></div>`
       + `<div class="drf-pick-row">`
@@ -1795,14 +1878,15 @@ export class AppController {
           const isSelf = this.isDatumOnSameFeature(lbl, activeId);
           const disabled = !assignedInModel || isSelf;
           const active = !disabled && this.ctxDrf.includes(lbl);
+          const refLbl = formatDatumRef(lbl, this.datumAssociations);
           const tip = !assignedInModel
             ? `Bezug ${lbl} ist noch nicht im Modell vergeben`
             : isSelf
               ? `Element ist selbst Bezug ${lbl}`
               : active
-                ? `Bezug ${lbl} (${this.datums[lbl]}) abwählen`
-                : `Bezug ${lbl} (${this.datums[lbl]}) für neue Lagetoleranz wählen`;
-          return `<button type="button" class="drf-pick-btn ${active ? 'active' : ''}" data-ctx-drf="${lbl}" ${disabled ? 'disabled' : ''} title="${escapeHtml(tip)}">${lbl}</button>`;
+                ? `Bezug ${refLbl} (${this.datums[lbl]}) abwählen`
+                : `Bezug ${refLbl} (${this.datums[lbl]}) für neue Lagetoleranz wählen`;
+          return `<button type="button" class="drf-pick-btn ${active ? 'active' : ''}" data-ctx-drf="${lbl}" ${disabled ? 'disabled' : ''} title="${escapeHtml(tip)}">${refLbl}</button>`;
         })
         .join('')
       + `</div>`;
@@ -1814,7 +1898,7 @@ export class AppController {
         const m = TOL_META[t];
         const existing = featTols.find((x) => x.type === t);
         const tip = existing
-          ? `Vergeben (${formatDinDecimal(existing.valueMm, 3)} mm${existing.datums.length ? ` | ${existing.datums.join('|')}` : ''}) – Klicken zum Entfernen`
+          ? `Vergeben (${formatDinDecimal(existing.valueMm, 3)} mm${existing.datums.length ? ` | ${existing.datums.map((l) => formatDatumRef(l, this.datumAssociations)).join('|')}` : ''}) – Klicken zum Entfernen`
           : c.allowed
             ? `${c.reason} – Klicken zum Zuweisen`
             : c.reason;
@@ -1826,7 +1910,9 @@ export class AppController {
     menu.innerHTML = `<div class="ctx-header">`
       + `<div class="ctx-header-left">`
       + `<span class="ctx-title" title="${escapeHtml(feat.name)}">${escapeHtml(feat.name)}</span>`
-      + (currentDatum ? `<span class="ctx-datum-pill">▲ ${currentDatum}</span>` : '')
+      + (currentDatum
+        ? `<span class="ctx-datum-pill ${curDatumAssoc === 'GM' ? 'is-gm' : ''}">▲ ${formatDatumRef(currentDatum, this.datumAssociations)}</span>`
+        : '')
       + `</div>`
       + `<button type="button" class="panel-head-btn" id="ctx-close" title="Schließen (Esc)">×</button>`
       + `</div>`
@@ -1874,6 +1960,15 @@ export class AppController {
     menu.querySelectorAll<HTMLButtonElement>('[data-ctx-datum-clear]').forEach((b) => {
       b.addEventListener('click', () => {
         this.assignDatum(b.dataset.ctxDatumClear as DatumLabel, null);
+        this.renderContextMenu();
+      });
+    });
+
+    menu.querySelectorAll<HTMLButtonElement>('[data-ctx-assoc]').forEach((b) => {
+      b.addEventListener('click', () => {
+        if (!currentDatum) return;
+        const mode = b.dataset.ctxAssoc as DatumAssociationType;
+        this.setDatumAssociation(currentDatum, mode);
         this.renderContextMenu();
       });
     });
@@ -2385,6 +2480,7 @@ export class AppController {
       if (valExp) valExp.textContent = `${Math.round(this.assemblyView.explodeFactor * 100)}%`;
       this.viewport.syncState({
         datums: this.datums,
+        datumAssociations: this.datumAssociations,
         tolerances: this.tolerances,
         deformState: this.deform,
         selectedId: this.selectedId,
@@ -2804,6 +2900,7 @@ export class AppController {
         this.el<HTMLInputElement>('sl-phase').value = this.deform.phase.toFixed(3);
         this.viewport.syncState({
           datums: this.datums,
+          datumAssociations: this.datumAssociations,
           tolerances: this.tolerances,
           deformState: this.deform,
           selectedId: this.selectedId,

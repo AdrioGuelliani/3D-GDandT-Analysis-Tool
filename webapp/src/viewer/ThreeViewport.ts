@@ -10,6 +10,7 @@ import {
 import { computeCombinedEnvelope } from '../gdt/combinedEnvelope';
 import {
   drawCanvasTolSymbol,
+  formatDatumRef,
   formatDinDecimal,
   TOL_META,
   usesDiameterZone,
@@ -21,20 +22,22 @@ import {
   getFeatureLimits,
   resolveToleranceZoneFrame,
 } from '../gdt/kinematics';
-import type {
-  AssemblyChainReport,
-  AssemblyMate,
-  AssemblyViewState,
-  AssociatedAxisDatum,
-  AssociatedPlaneDatum,
-  AssocDrfContext,
-  CombinedEnvelope,
-  DatumLabel,
-  DatumMap,
-  DeformState,
-  PartDisplayMode,
-  SdtReport,
-  ToleranceSpec,
+import {
+  createDefaultDatumAssociations,
+  type AssemblyChainReport,
+  type AssemblyMate,
+  type AssemblyViewState,
+  type AssociatedAxisDatum,
+  type AssociatedPlaneDatum,
+  type AssocDrfContext,
+  type CombinedEnvelope,
+  type DatumAssociationMap,
+  type DatumLabel,
+  type DatumMap,
+  type DeformState,
+  type PartDisplayMode,
+  type SdtReport,
+  type ToleranceSpec,
 } from '../gdt/types';
 
 export interface HitCandidate {
@@ -264,6 +267,7 @@ export class ThreeViewport {
   // App state synced into viewport
   private model: CadModel | null = null;
   private datums: DatumMap = { A: null, B: null, C: null };
+  private datumAssociations: DatumAssociationMap = createDefaultDatumAssociations();
   private tolerances: ToleranceSpec[] = [];
   private deformState: DeformState | null = null;
   private selectedId: string | null = null;
@@ -520,6 +524,7 @@ export class ThreeViewport {
 
   public syncState(params: {
     datums: DatumMap;
+    datumAssociations?: DatumAssociationMap;
     tolerances: ToleranceSpec[];
     deformState: DeformState;
     selectedId: string | null;
@@ -532,6 +537,9 @@ export class ThreeViewport {
     rebuildGeometry?: boolean;
   }): void {
     this.datums = params.datums;
+    if (params.datumAssociations !== undefined) {
+      this.datumAssociations = { ...params.datumAssociations };
+    }
     this.tolerances = params.tolerances;
     this.deformState = params.deformState;
     this.selectedId = params.selectedId;
@@ -934,7 +942,14 @@ export class ThreeViewport {
     // FIRST, so all datum-referenced 3D zones and deformed target features couple
     // directly to the live tilted Prüfplatte A / shifted Bezugsachse B / DRF!
     // =========================================================================
-    const assoc = computeAllAssociatedDatums(this.model, this.datums, this.tolerances, state, visScale);
+    const assoc = computeAllAssociatedDatums(
+      this.model,
+      this.datums,
+      this.tolerances,
+      state,
+      visScale,
+      this.datumAssociations,
+    );
     this.lastAssocDrf = assoc;
     this.lastAssocPlanes = assoc.planes;
     this.lastAssocAxes = assoc.axes;
@@ -1361,16 +1376,21 @@ export class ThreeViewport {
     // =========================================================================
     disposeGroup(this.assocDatumGroup);
     if (state.showAssocDatums) {
-      const plateCol = new THREE.Color(0x10b981);
-      const gridCol = new THREE.Color(0x34d399);
+      const extPlateCol = new THREE.Color(0x10b981);
+      const extGridCol = new THREE.Color(0x34d399);
+      const gmPlateCol = new THREE.Color(0x06b6d4);
+      const gmGridCol = new THREE.Color(0x22d3ee);
       const peakCol = new THREE.Color(0xfbbf24);
 
       for (const ap of assoc.planes) {
         const datumFeat = this.model.features.find((f) => f.id === ap.featId);
         if (datumFeat && this.getPartMode(datumFeat.partName) === 'hidden') continue;
         const partOff = datumFeat ? this.getPartOffset(datumFeat.partName) : ([0, 0, 0] as Vec3);
+        const isGm = ap.association === 'GM';
+        const plateCol = isGm ? gmPlateCol : extPlateCol;
+        const gridCol = isGm ? gmGridCol : extGridCol;
 
-        // Align rectangular Prüfplatte grid with the CAD face's nominal edges rotated cleanly onto ap.normal
+        // Align rectangular datum grid with the CAD face's nominal edges rotated cleanly onto ap.normal
         let pe1 = ap.e1;
         let pe2 = ap.e2;
         let shape: Plane2DShape;
@@ -1410,7 +1430,7 @@ export class ThreeViewport {
           new THREE.MeshBasicMaterial({
             color: plateCol,
             transparent: true,
-            opacity: 0.16,
+            opacity: isGm ? 0.18 : 0.16,
             side: THREE.DoubleSide,
             depthWrite: false,
           }),
@@ -1435,35 +1455,49 @@ export class ThreeViewport {
             new THREE.Vector3(...b1),
           );
         }
-        const gridLines = new THREE.LineSegments(
-          new THREE.BufferGeometry().setFromPoints(gridPts),
-          new THREE.LineBasicMaterial({ color: gridCol, transparent: true, opacity: 0.55 }),
-        );
+        const gridGeo = new THREE.BufferGeometry().setFromPoints(gridPts);
+        const dashUnit = Math.max(0.8, Math.min(w, h) * 0.045);
+        const gridMat = isGm
+          ? new THREE.LineDashedMaterial({
+              color: gridCol,
+              transparent: true,
+              opacity: 0.72,
+              dashSize: dashUnit,
+              gapSize: dashUnit * 0.65,
+            })
+          : new THREE.LineBasicMaterial({ color: gridCol, transparent: true, opacity: 0.55 });
+        const gridLines = new THREE.LineSegments(gridGeo, gridMat);
+        if (isGm) gridLines.computeLineDistances();
         gridLines.renderOrder = 16;
         this.assocDatumGroup.add(gridLines);
 
-        // Gold Contact Peak Spheres (ISO 5459: 3-point primary / 2-point secondary / 1-point tertiary!)
-        const dotScale = clamp(state.contactPointScale ?? 1.0, 0.35, 2.5);
-        const dotGeo = new THREE.SphereGeometry(
-          Math.max(0.24, this.model.diag * 0.0062) * dotScale,
-          14,
-          14,
-        );
-        const dotMat = new THREE.MeshBasicMaterial({ color: peakCol, depthTest: false });
-        for (const cp of ap.contactPoints) {
-          const shiftedCp = vAdd(cp, partOff);
-          const sph = new THREE.Mesh(dotGeo.clone(), dotMat);
-          sph.position.set(shiftedCp[0], shiftedCp[1], shiftedCp[2]);
-          sph.renderOrder = 25;
-          this.assocDatumGroup.add(sph);
+        // Gold Contact Peak Spheres (CE: 3/2/1 exterior peaks, GE: 1-3 active KKT peaks, GM: 0 contacts!)
+        if (ap.contactPoints.length > 0) {
+          const dotScale = clamp(state.contactPointScale ?? 1.0, 0.35, 2.5);
+          const dotGeo = new THREE.SphereGeometry(
+            Math.max(0.24, this.model.diag * 0.0062) * dotScale,
+            14,
+            14,
+          );
+          const dotMat = new THREE.MeshBasicMaterial({ color: peakCol, depthTest: false });
+          for (const cp of ap.contactPoints) {
+            const shiftedCp = vAdd(cp, partOff);
+            const sph = new THREE.Mesh(dotGeo.clone(), dotMat);
+            sph.position.set(shiftedCp[0], shiftedCp[1], shiftedCp[2]);
+            sph.renderOrder = 25;
+            this.assocDatumGroup.add(sph);
+          }
+          dotGeo.dispose();
         }
-        dotGeo.dispose();
       }
 
       for (const aa of assoc.axes) {
         const datumFeat = this.model.features.find((f) => f.id === aa.featId);
         if (datumFeat && this.getPartMode(datumFeat.partName) === 'hidden') continue;
         const partOff = datumFeat ? this.getPartOffset(datumFeat.partName) : ([0, 0, 0] as Vec3);
+        const isGm = aa.association === 'GM';
+        const axisCol = isGm ? gmPlateCol : extPlateCol;
+        const ringCol = isGm ? gmGridCol : extGridCol;
         const orig = vAdd(aa.origin, partOff);
         const len = Math.max(1, aa.axialMax - aa.axialMin);
         const pad = len * 0.22;
@@ -1474,13 +1508,27 @@ export class ThreeViewport {
             new THREE.Vector3(...p0),
             new THREE.Vector3(...p1),
           ]),
-          new THREE.LineBasicMaterial({ color: plateCol, depthTest: false }),
+          new THREE.LineBasicMaterial({ color: axisCol, depthTest: false }),
         );
         axisLine.renderOrder = 22;
         this.assocDatumGroup.add(axisLine);
 
-        this.addContourRing(this.assocDatumGroup, vAdd(orig, vScale(aa.axis, aa.axialMin)), aa.axis, aa.radius, gridCol, true);
-        this.addContourRing(this.assocDatumGroup, vAdd(orig, vScale(aa.axis, aa.axialMax)), aa.axis, aa.radius, gridCol, true);
+        this.addContourRing(
+          this.assocDatumGroup,
+          vAdd(orig, vScale(aa.axis, aa.axialMin)),
+          aa.axis,
+          aa.radius,
+          ringCol,
+          isGm,
+        );
+        this.addContourRing(
+          this.assocDatumGroup,
+          vAdd(orig, vScale(aa.axis, aa.axialMax)),
+          aa.axis,
+          aa.radius,
+          ringCol,
+          isGm,
+        );
       }
     }
 
@@ -1944,7 +1992,13 @@ export class ThreeViewport {
 
         const wSym = 24;
         const wVal = 52;
-        const wDat = tol.datums.length * 20;
+        const datumCells = tol.datums.map((d) => {
+          const text = formatDatumRef(d, this.datumAssociations);
+          const isGm = this.datumAssociations[d] === 'GM';
+          const w = text.length > 1 ? 48 : 20;
+          return { text, isGm, w };
+        });
+        const wDat = datumCells.reduce((acc, c) => acc + c.w, 0);
         const totalW = wSym + wVal + wDat;
         const hBox = 22;
 
@@ -1996,16 +2050,26 @@ export class ThreeViewport {
         ctx.textBaseline = 'middle';
         ctx.fillText(valStr, x0 + wSym + wVal * 0.5, cy + 0.5);
 
-        // Datum cells
-        tol.datums.forEach((d, i) => {
-          const dx = x0 + wSym + wVal + i * 20;
+        // Datum cells (DIN EN ISO 5459:2024 — e.g. A, A[GE], A[GM])
+        let curX = x0 + wSym + wVal;
+        for (const cell of datumCells) {
+          ctx.strokeStyle = borderCol;
           ctx.beginPath();
-          ctx.moveTo(dx, y0);
-          ctx.lineTo(dx, y0 + hBox);
+          ctx.moveTo(curX, y0);
+          ctx.lineTo(curX, y0 + hBox);
           ctx.stroke();
-          ctx.font = '700 11px Inter, system-ui, sans-serif';
-          ctx.fillText(d, dx + 10, cy + 0.5);
-        });
+          ctx.fillStyle = cell.isGm
+            ? this.isLightTheme
+              ? '#0891b2'
+              : '#22d3ee'
+            : fg;
+          ctx.font =
+            cell.text.length > 1
+              ? '700 10px "JetBrains Mono", ui-monospace, monospace'
+              : '700 11px Inter, system-ui, sans-serif';
+          ctx.fillText(cell.text, curX + cell.w * 0.5, cy + 0.5);
+          curX += cell.w;
+        }
         ctx.restore();
       }
     }

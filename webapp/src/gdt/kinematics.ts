@@ -12,16 +12,19 @@ import {
   vSub,
   vUnit,
 } from '../cad/vec3';
-import type {
-  AssociatedAxisDatum,
-  AssociatedPlaneDatum,
-  AssocDrfContext,
-  DatumLabel,
-  DatumMap,
-  DeformState,
-  ToleranceSpec,
-  ToleranceType,
-  ToleranceZoneFrame,
+import {
+  DEFAULT_DATUM_ASSOCIATION,
+  type AssociatedAxisDatum,
+  type AssociatedPlaneDatum,
+  type AssocDrfContext,
+  type DatumAssociationMap,
+  type DatumAssociationType,
+  type DatumLabel,
+  type DatumMap,
+  type DeformState,
+  type ToleranceSpec,
+  type ToleranceType,
+  type ToleranceZoneFrame,
 } from './types';
 
 /** Default general geometric deviation (ISO 2768-mK / ISO 22081 Allgemeinabweichung) in mm. */
@@ -1166,11 +1169,496 @@ function convexHull2DIndices(pts: Array<{ u: number; v: number }>): number[] {
   return lower.concat(upper);
 }
 
+/** Solve a small symmetric positive-definite linear system A*x = b (1x1, 2x2, or 3x3). */
+function solveSmallSPD(A: number[][], b: number[]): number[] | null {
+  const n = b.length;
+  if (n === 1) {
+    if (Math.abs(A[0][0]) < 1e-15) return null;
+    return [b[0] / A[0][0]];
+  }
+  if (n === 2) {
+    const det = A[0][0] * A[1][1] - A[0][1] * A[1][0];
+    if (Math.abs(det) < 1e-15) return null;
+    return [
+      (A[1][1] * b[0] - A[0][1] * b[1]) / det,
+      (-A[1][0] * b[0] + A[0][0] * b[1]) / det,
+    ];
+  }
+  // 3x3 Gaussian elimination with partial pivoting
+  const M = A.map((row, i) => [...row, b[i]]);
+  for (let col = 0; col < n; col++) {
+    let piv = col;
+    for (let r = col + 1; r < n; r++) {
+      if (Math.abs(M[r][col]) > Math.abs(M[piv][col])) piv = r;
+    }
+    if (Math.abs(M[piv][col]) < 1e-15) return null;
+    if (piv !== col) {
+      const tmp = M[col];
+      M[col] = M[piv];
+      M[piv] = tmp;
+    }
+    const diag = M[col][col];
+    for (let r = col + 1; r < n; r++) {
+      const factor = M[r][col] / diag;
+      for (let c = col; c <= n; c++) M[r][c] -= factor * M[col][c];
+    }
+  }
+  const x = new Array<number>(n).fill(0);
+  for (let r = n - 1; r >= 0; r--) {
+    let sum = M[r][n];
+    for (let c = r + 1; c < n; c++) sum -= M[r][c] * x[c];
+    x[r] = sum / M[r][r];
+  }
+  return x;
+}
+
 /**
- * DIN EN ISO 5459 Associated Datum Plane (Bezugs-Ersatzebene / Prüfplatte):
- * - Primary: exact exterior 3-point tangent support plane (ZERO material penetration, stable tripod contact).
- * - Secondary perpendicular to primary (`secondary_perp`): exact 2-point exterior support plane strictly ⊥ primaryNormal.
- * - Tertiary (`tertiary_fixed`): exact 1-point exterior support plane with fixed orientation.
+ * Compute continuous-surface area weights per mesh vertex in local 2D plane coordinates (u, v),
+ * ensuring ISO 5459 Gaussian integrals [GE] / [GM] are invariant to local triangulation density.
+ */
+function computePlaneVertexAreaWeights(
+  indices: Uint32Array | undefined,
+  nVerts: number,
+  pts: Array<{ u: number; v: number }>,
+): Float64Array {
+  const weights = new Float64Array(nVerts);
+  let totalArea = 0;
+  if (indices && indices.length >= 3) {
+    for (let t = 0; t + 2 < indices.length; t += 3) {
+      const i0 = indices[t];
+      const i1 = indices[t + 1];
+      const i2 = indices[t + 2];
+      if (i0 >= nVerts || i1 >= nVerts || i2 >= nVerts) continue;
+      const p0 = pts[i0];
+      const p1 = pts[i1];
+      const p2 = pts[i2];
+      const area = 0.5 * Math.abs((p1.u - p0.u) * (p2.v - p0.v) - (p2.u - p0.u) * (p1.v - p0.v));
+      if (area > 0) {
+        const share = area / 3;
+        weights[i0] += share;
+        weights[i1] += share;
+        weights[i2] += share;
+        totalArea += area;
+      }
+    }
+  }
+  if (totalArea <= 1e-12) {
+    weights.fill(1);
+  }
+  return weights;
+}
+
+/**
+ * Exact 2-variable Primal Active-Set QP solver for ISO 5459:2024 [GE] on a secondary perpendicular plane:
+ *   min_{c0, slope} 0.5 * sum_i w_i * (c0 + slope * t_i - h_i)^2   s.t.  c0 + slope * t_i >= h_i  forall i.
+ * Returns exact global optimum and 1 or 2 active contact points.
+ */
+function solveGaussianExteriorLineQP(
+  pts: Array<{ t: number; h: number; w: number; p: Vec3 }>,
+  hRange: number,
+): { slope: number; c0: number; contactPoints: Vec3[] } {
+  const n = pts.length;
+  if (n === 0) return { slope: 0, c0: 0, contactPoints: [] };
+
+  let wSum = 0;
+  for (const pt of pts) wSum += pt.w;
+  const invW = wSum > 1e-15 ? 1 / wSum : 1 / n;
+
+  let tBar = 0;
+  let hBar = 0;
+  for (const pt of pts) {
+    const wi = wSum > 1e-15 ? pt.w * invW : invW;
+    tBar += wi * pt.t;
+    hBar += wi * pt.h;
+  }
+
+  let stt = 0;
+  let sth = 0;
+  const x = new Float64Array(n);
+  const z = new Float64Array(n);
+  for (let i = 0; i < n; i++) {
+    const wi = wSum > 1e-15 ? pts[i].w * invW : invW;
+    const xi = pts[i].t - tBar;
+    const zi = pts[i].h - hBar;
+    x[i] = xi;
+    z[i] = zi;
+    stt += wi * xi * xi;
+    sth += wi * xi * zi;
+  }
+
+  if (stt <= 1e-12) {
+    let bestI = 0;
+    for (let i = 1; i < n; i++) if (pts[i].h > pts[bestI].h) bestI = i;
+    return { slope: 0, c0: pts[bestI].h, contactPoints: [pts[bestI].p] };
+  }
+
+  const sG = sth / stt;
+  const invStt = 1 / stt;
+
+  // Initial strictly feasible point: shifted free Gaussian line
+  let k0 = 0;
+  let d0 = -Infinity;
+  for (let i = 0; i < n; i++) {
+    const req = z[i] - sG * x[i];
+    if (req > d0) {
+      d0 = req;
+      k0 = i;
+    }
+  }
+  let q: [number, number] = [d0, sG];
+  let W: number[] = [k0];
+  let lastLam: number[] = [Math.max(1, d0)];
+  const eps = Math.max(1e-9, hRange * 1e-6);
+  const visitedW = new Set<string>();
+
+  for (let iter = 0; iter < 50; iter++) {
+    const m = W.length;
+    if (m === 0) break;
+    const G: number[][] = Array.from({ length: m }, () => new Array<number>(m).fill(0));
+    const rhs = new Array<number>(m).fill(0);
+    for (let r = 0; r < m; r++) {
+      const ir = W[r];
+      rhs[r] = z[ir] - sG * x[ir];
+      for (let c = 0; c < m; c++) {
+        const ic = W[c];
+        G[r][c] = 1 + x[ir] * x[ic] * invStt;
+      }
+    }
+    const lam = solveSmallSPD(G, rhs);
+    if (!lam) break;
+    lastLam = lam;
+
+    let qd = 0;
+    let qs = sG;
+    for (let r = 0; r < m; r++) {
+      const ir = W[r];
+      qd += lam[r];
+      qs += lam[r] * x[ir] * invStt;
+    }
+    const qSub: [number, number] = [qd, qs];
+
+    let maxViol = 0;
+    for (let i = 0; i < n; i++) {
+      const viol = z[i] - (qSub[0] + qSub[1] * x[i]);
+      if (viol > maxViol) maxViol = viol;
+    }
+
+    if (maxViol <= eps) {
+      q = qSub;
+      let minLam = Infinity;
+      let dropPos = -1;
+      for (let r = 0; r < m; r++) {
+        if (lam[r] < minLam) {
+          minLam = lam[r];
+          dropPos = r;
+        }
+      }
+      if (minLam >= -1e-10 * (1 + Math.abs(d0))) break;
+      if (dropPos >= 0 && m > 1) {
+        const nextW = W.filter((_, idx) => idx !== dropPos);
+        const key = [...nextW].sort((a, b) => a - b).join(',');
+        if (visitedW.has(key)) break;
+        visitedW.add(key);
+        W = nextW;
+      } else {
+        break;
+      }
+    } else {
+      const pd = qSub[0] - q[0];
+      const ps = qSub[1] - q[1];
+      let alpha = 1;
+      let blockIdx = -1;
+      for (let i = 0; i < n; i++) {
+        if (W.includes(i)) continue;
+        const denom = pd + ps * x[i];
+        if (denom < -1e-12) {
+          const slack = Math.max(0, q[0] + q[1] * x[i] - z[i]);
+          const step = slack / -denom;
+          if (step < alpha) {
+            alpha = step;
+            blockIdx = i;
+          }
+        }
+      }
+      if (blockIdx < 0) {
+        q = qSub;
+        break;
+      }
+      q = [q[0] + alpha * pd, q[1] + alpha * ps];
+      if (W.length < 2) {
+        W = [...W, blockIdx];
+      } else {
+        break;
+      }
+    }
+  }
+
+  const slope = q[1];
+  const c0 = hBar + q[0] - slope * tBar;
+  const maxLam = lastLam.reduce((a, b) => Math.max(a, b), 0);
+  const contactPoints: Vec3[] = [];
+  for (let r = 0; r < W.length; r++) {
+    if (lastLam[r] === undefined || lastLam[r] > 1e-8 * Math.max(1e-12, maxLam)) {
+      contactPoints.push(pts[W[r]].p);
+    }
+  }
+  if (contactPoints.length === 0 && W.length > 0) contactPoints.push(pts[W[0]].p);
+  return { slope, c0, contactPoints };
+}
+
+/**
+ * Exact 3-variable Primal Active-Set QP solver for ISO 5459:2024 [GE] on a primary datum plane:
+ *   min_{c0, a, b} 0.5 * sum_i w_i * (c0 + a*u_i + b*v_i - h_i)^2
+ *   subject to     c0 + a*u_i + b*v_i >= h_i  forall i.
+ *
+ * Returns the exact KKT global optimum and its 1, 2, or 3 active contact points.
+ */
+function solveGaussianExteriorPlaneQP(
+  pts: Array<{ u: number; v: number; h: number; w: number; p: Vec3 }>,
+  R: number,
+  hRange: number,
+): { a: number; b: number; c0: number; contactPoints: Vec3[] } {
+  const n = pts.length;
+  if (n === 0) return { a: 0, b: 0, c0: 0, contactPoints: [] };
+
+  let wSum = 0;
+  for (const pt of pts) wSum += pt.w;
+  const invW = wSum > 1e-15 ? 1 / wSum : 1 / n;
+
+  let uBar = 0;
+  let vBar = 0;
+  let hBar = 0;
+  for (const pt of pts) {
+    const wi = wSum > 1e-15 ? pt.w * invW : invW;
+    uBar += wi * pt.u;
+    vBar += wi * pt.v;
+    hBar += wi * pt.h;
+  }
+
+  let sxx = 0;
+  let sxy = 0;
+  let syy = 0;
+  let sxz = 0;
+  let syz = 0;
+  const x = new Float64Array(n);
+  const y = new Float64Array(n);
+  const z = new Float64Array(n);
+  for (let i = 0; i < n; i++) {
+    const wi = wSum > 1e-15 ? pts[i].w * invW : invW;
+    const xi = pts[i].u - uBar;
+    const yi = pts[i].v - vBar;
+    const zi = pts[i].h - hBar;
+    x[i] = xi;
+    y[i] = yi;
+    z[i] = zi;
+    sxx += wi * xi * xi;
+    sxy += wi * xi * yi;
+    syy += wi * yi * yi;
+    sxz += wi * xi * zi;
+    syz += wi * yi * zi;
+  }
+
+  const detS = sxx * syy - sxy * sxy;
+  if (detS <= 1e-12 * Math.max(1, R * R * R * R)) {
+    let bestI = 0;
+    for (let i = 1; i < n; i++) if (pts[i].h > pts[bestI].h) bestI = i;
+    return { a: 0, b: 0, c0: pts[bestI].h, contactPoints: [pts[bestI].p] };
+  }
+
+  const aG = (syy * sxz - sxy * syz) / detS;
+  const bG = (sxx * syz - sxy * sxz) / detS;
+
+  // Inverse of 2x2 slope covariance matrix S
+  const ixx = syy / detS;
+  const ixy = -sxy / detS;
+  const iyy = sxx / detS;
+
+  // Initial strictly feasible point: free Gaussian plane shifted outward to outermost point
+  let k0 = 0;
+  let d0 = -Infinity;
+  for (let i = 0; i < n; i++) {
+    const req = z[i] - aG * x[i] - bG * y[i];
+    if (req > d0) {
+      d0 = req;
+      k0 = i;
+    }
+  }
+  let q: [number, number, number] = [d0, aG, bG];
+  let W: number[] = [k0];
+  let lastLam: number[] = [Math.max(1, d0)];
+  const eps = Math.max(1e-9, hRange * 1e-6);
+  const visitedW = new Set<string>();
+
+  for (let iter = 0; iter < 80; iter++) {
+    const m = W.length;
+    if (m === 0) break;
+
+    const G: number[][] = Array.from({ length: m }, () => new Array<number>(m).fill(0));
+    const rhs = new Array<number>(m).fill(0);
+    // H^-1 * c_r = [1, ixx*x_r + ixy*y_r, ixy*x_r + iyy*y_r]
+    const hinvC: Array<[number, number, number]> = [];
+    for (let r = 0; r < m; r++) {
+      const ir = W[r];
+      const hx = ixx * x[ir] + ixy * y[ir];
+      const hy = ixy * x[ir] + iyy * y[ir];
+      hinvC.push([1, hx, hy]);
+      rhs[r] = z[ir] - (aG * x[ir] + bG * y[ir]);
+    }
+    for (let r = 0; r < m; r++) {
+      for (let c = 0; c < m; c++) {
+        const ic = W[c];
+        G[r][c] = hinvC[r][0] + hinvC[r][1] * x[ic] + hinvC[r][2] * y[ic];
+      }
+    }
+
+    const lam = solveSmallSPD(G, rhs);
+    if (!lam) break;
+    lastLam = lam;
+
+    let qd = 0;
+    let qa = aG;
+    let qb = bG;
+    for (let r = 0; r < m; r++) {
+      qd += lam[r] * hinvC[r][0];
+      qa += lam[r] * hinvC[r][1];
+      qb += lam[r] * hinvC[r][2];
+    }
+    const qSub: [number, number, number] = [qd, qa, qb];
+
+    let maxViol = 0;
+    for (let i = 0; i < n; i++) {
+      const viol = z[i] - (qSub[0] + qSub[1] * x[i] + qSub[2] * y[i]);
+      if (viol > maxViol) maxViol = viol;
+    }
+
+    if (maxViol <= eps) {
+      q = qSub;
+      let minLam = Infinity;
+      let dropPos = -1;
+      for (let r = 0; r < m; r++) {
+        if (lam[r] < minLam) {
+          minLam = lam[r];
+          dropPos = r;
+        }
+      }
+      if (minLam >= -1e-10 * (1 + Math.abs(d0))) break;
+      if (dropPos >= 0 && m > 1) {
+        const nextW = W.filter((_, idx) => idx !== dropPos);
+        const key = [...nextW].sort((a, b) => a - b).join(',');
+        if (visitedW.has(key)) break;
+        visitedW.add(key);
+        W = nextW;
+      } else {
+        break;
+      }
+    } else {
+      const pd = qSub[0] - q[0];
+      const pa = qSub[1] - q[1];
+      const pb = qSub[2] - q[2];
+      let alpha = 1;
+      let blockIdx = -1;
+      for (let i = 0; i < n; i++) {
+        if (W.includes(i)) continue;
+        const denom = pd + pa * x[i] + pb * y[i];
+        if (denom < -1e-12 * (1 + R)) {
+          const slack = Math.max(0, q[0] + q[1] * x[i] + q[2] * y[i] - z[i]);
+          const step = slack / -denom;
+          if (step < alpha) {
+            alpha = step;
+            blockIdx = i;
+          }
+        }
+      }
+      if (blockIdx < 0) {
+        q = qSub;
+        break;
+      }
+      q = [q[0] + alpha * pd, q[1] + alpha * pa, q[2] + alpha * pb];
+      if (W.length < 3) {
+        W = [...W, blockIdx];
+      } else {
+        break;
+      }
+    }
+  }
+
+  const a = q[1];
+  const b = q[2];
+  const c0 = hBar + q[0] - a * uBar - b * vBar;
+  const maxLam = lastLam.reduce((acc, v) => Math.max(acc, v), 0);
+  const contactPoints: Vec3[] = [];
+  for (let r = 0; r < W.length; r++) {
+    if (lastLam[r] === undefined || lastLam[r] > 1e-8 * Math.max(1e-12, maxLam)) {
+      contactPoints.push(pts[W[r]].p);
+    }
+  }
+  if (contactPoints.length === 0 && W.length > 0) contactPoints.push(pts[W[0]].p);
+  return { a, b, c0, contactPoints };
+}
+
+/** Compact deterministic Nelder-Mead simplex minimizer (2D or 4D) for cylinder datum association. */
+function nelderMeadMinimize(
+  x0: number[],
+  stepSizes: number[],
+  evalFn: (x: number[]) => number,
+  maxIter = 45,
+): number[] {
+  const dim = x0.length;
+  const simplex: Array<{ x: number[]; f: number }> = [{ x: [...x0], f: evalFn(x0) }];
+  for (let d = 0; d < dim; d++) {
+    const pt = [...x0];
+    pt[d] += stepSizes[d];
+    simplex.push({ x: pt, f: evalFn(pt) });
+  }
+
+  for (let iter = 0; iter < maxIter; iter++) {
+    simplex.sort((a, b) => a.f - b.f);
+    if (simplex[dim].f - simplex[0].f <= 1e-12 * (1 + Math.abs(simplex[0].f))) break;
+
+    const centroid = new Array<number>(dim).fill(0);
+    for (let i = 0; i < dim; i++) {
+      for (let d = 0; d < dim; d++) centroid[d] += simplex[i].x[d] / dim;
+    }
+    const worst = simplex[dim];
+
+    // Reflection
+    const xr = centroid.map((c, d) => c + (c - worst.x[d]));
+    const fr = evalFn(xr);
+    if (fr < simplex[0].f) {
+      // Expansion
+      const xe = centroid.map((c, d) => c + 2 * (xr[d] - c));
+      const fe = evalFn(xe);
+      simplex[dim] = fe < fr ? { x: xe, f: fe } : { x: xr, f: fr };
+    } else if (fr < simplex[dim - 1].f) {
+      simplex[dim] = { x: xr, f: fr };
+    } else {
+      // Contraction
+      const xc =
+        fr < worst.f
+          ? centroid.map((c, d) => c + 0.5 * (xr[d] - c))
+          : centroid.map((c, d) => c + 0.5 * (worst.x[d] - c));
+      const fc = evalFn(xc);
+      if (fc < Math.min(fr, worst.f)) {
+        simplex[dim] = { x: xc, f: fc };
+      } else {
+        // Shrink toward best
+        const best = simplex[0].x;
+        for (let i = 1; i <= dim; i++) {
+          const xs = best.map((b, d) => b + 0.5 * (simplex[i].x[d] - b));
+          simplex[i] = { x: xs, f: evalFn(xs) };
+        }
+      }
+    }
+  }
+  simplex.sort((a, b) => a.f - b.f);
+  return simplex[0].x;
+}
+
+/**
+ * DIN EN ISO 5459 Associated Datum Plane (Bezugs-Ersatzebene):
+ * - `[CE]` (ISO 5459:2011): exterior Minimax support plane (Prüfplatte, 3/2/1 high points, zero penetration).
+ * - `[GE]` (ISO 5459:2024): exterior Gaussian plane (least squares outside material, 1–3 active contact points).
+ * - `[GM]` (ISO 5459 KMG): unconstrained Gaussian mean plane (cuts through real surface, 0 contact points).
  */
 export function computeAssociatedPlaneDatum(
   label: DatumLabel,
@@ -1184,6 +1672,7 @@ export function computeAssociatedPlaneDatum(
   constraint?:
     | { kind: 'secondary_perp'; primaryNormal: Vec3 }
     | { kind: 'tertiary_fixed'; fixedNormal: Vec3 },
+  association: DatumAssociationType = DEFAULT_DATUM_ASSOCIATION,
 ): AssociatedPlaneDatum | null {
   if (feat.type !== 'plane' || !feat.mesh) return null;
 
@@ -1193,50 +1682,72 @@ export function computeAssociatedPlaneDatum(
   const nVerts = pos.length / 3;
   const n0 = vUnit(feat.axis);
   const R = Math.max(1, feat.radius ?? 10);
+  const [e1Base, e2Base] = orthoBasis(n0);
 
-  // --- ISO 5459 TERTIARY PLANE (1-point exterior contact, fixed orientation) ---
+  // Precompute local (u, v) and continuous-surface area weights for mesh-density-invariant [GE]/[GM]
+  const rawUv: Array<{ u: number; v: number }> = new Array(nVerts);
+  for (let i = 0; i < nVerts; i++) {
+    const p: Vec3 = [pos[i * 3], pos[i * 3 + 1], pos[i * 3 + 2]];
+    const rel = vSub(p, feat.origin);
+    rawUv[i] = { u: vDot(rel, e1Base), v: vDot(rel, e2Base) };
+  }
+  const areaWeights = computePlaneVertexAreaWeights(feat.mesh.indices, nVerts, rawUv);
+
+  // --- ISO 5459 TERTIARY PLANE (fixed orientation: 1-point exterior contact for CE/GE, mean plane for GM) ---
   if (constraint?.kind === 'tertiary_fixed') {
     const nFix = vUnit(alignSign(constraint.fixedNormal, n0));
     const [ae1, ae2] = orthoBasis(nFix);
     let maxH = -Infinity;
     let minH = Infinity;
+    let wSum = 0;
+    let whSum = 0;
     let bestPt: Vec3 = [...feat.origin];
     for (let i = 0; i < nVerts; i++) {
       const p: Vec3 = [pos[i * 3], pos[i * 3 + 1], pos[i * 3 + 2]];
       const h = vDot(vSub(p, feat.origin), nFix);
+      const w = areaWeights[i];
+      wSum += w;
+      whSum += w * h;
       if (h > maxH) {
         maxH = h;
         bestPt = p;
       }
       if (h < minH) minH = h;
     }
-    const maxGap = Math.max(0, maxH - minH);
+    const c0 = association === 'GM' ? (wSum > 1e-15 ? whSum / wSum : 0.5 * (maxH + minH)) : maxH;
+    const maxGap = Math.max(0, c0 - minH);
+    const maxPen = Math.max(0, maxH - c0);
     const cosTilt = clamp(Math.abs(vDot(nFix, n0)), 0, 1);
-    const tiltDeg = ((Math.acos(cosTilt) / Math.max(1, visualScale)) * 180) / Math.PI;
+    const sinTilt = Math.sqrt(Math.max(0, 1 - cosTilt * cosTilt));
+    const tiltDeg = (Math.atan(sinTilt / Math.max(1e-9, cosTilt * physScale)) * 180) / Math.PI;
     return {
       label,
       featId: feat.id,
-      origin: vAdd(feat.origin, vScale(nFix, maxH)),
+      association,
+      origin: vAdd(feat.origin, vScale(nFix, c0)),
       normal: nFix,
       e1: ae1,
       e2: ae2,
       radius: R,
-      contactPoints: [bestPt],
+      contactPoints: association === 'GM' ? [] : [bestPt],
       maxGapMm: maxGap / physScale,
+      maxPenetrationMm: maxPen / physScale,
       tiltDeg,
     };
   }
 
-  // --- ISO 5459 SECONDARY PERPENDICULAR PLANE (2-point exterior contact, strictly ⊥ primaryNormal) ---
+  // --- ISO 5459 SECONDARY PERPENDICULAR PLANE (strictly ⊥ primaryNormal) ---
   if (constraint?.kind === 'secondary_perp') {
     const pNorm = vUnit(constraint.primaryNormal);
     const nProj = vSub(n0, vScale(pNorm, vDot(n0, pNorm)));
     if (vNorm(nProj) > 0.25) {
       const nRef = vUnit(nProj);
       const tAxis = vUnit(vCross(pNorm, nRef));
-      const pts1D: Array<{ t: number; h: number; p: Vec3 }> = [];
+      const pts1D: Array<{ t: number; h: number; w: number; p: Vec3 }> = [];
       let tMin = Infinity;
       let tMax = -Infinity;
+      let hMin = Infinity;
+      let hMax = -Infinity;
       for (let i = 0; i < nVerts; i++) {
         const p: Vec3 = [pos[i * 3], pos[i * 3 + 1], pos[i * 3 + 2]];
         const rel = vSub(p, feat.origin);
@@ -1244,62 +1755,105 @@ export function computeAssociatedPlaneDatum(
         const h = vDot(rel, nRef);
         if (t < tMin) tMin = t;
         if (t > tMax) tMax = t;
-        pts1D.push({ t, h, p });
-      }
-      const tMid = 0.5 * (tMin + tMax);
-
-      // Build upper convex hull in (t, h) and find the unique support edge straddling tMid
-      pts1D.sort((a, b) => a.t - b.t || b.h - a.h);
-      const upper: Array<{ t: number; h: number; p: Vec3 }> = [];
-      for (const pt of pts1D) {
-        if (upper.length > 0 && Math.abs(pt.t - upper[upper.length - 1].t) < 1e-6) {
-          continue; // keep highest h for coinciding t
-        }
-        while (upper.length >= 2) {
-          const o = upper[upper.length - 2];
-          const a = upper[upper.length - 1];
-          const cross = (a.t - o.t) * (pt.h - o.h) - (a.h - o.h) * (pt.t - o.t);
-          if (cross >= -1e-10) upper.pop();
-          else break;
-        }
-        upper.push(pt);
+        if (h < hMin) hMin = h;
+        if (h > hMax) hMax = h;
+        pts1D.push({ t, h, w: areaWeights[i], p });
       }
 
       let slope = 0;
-      let c0 = upper[0]?.h ?? 0;
-      let contacts: Vec3[] = upper[0] ? [upper[0].p] : [[...feat.origin]];
+      let c0 = hMax;
+      let contacts: Vec3[] = [];
 
-      if (upper.length >= 2) {
-        let segIdx = 0;
-        for (let i = 0; i < upper.length - 1; i++) {
-          if (upper[i].t <= tMid + 1e-6 && upper[i + 1].t >= tMid - 1e-6) {
-            segIdx = i;
-            break;
+      if (association === 'GM') {
+        let wSum = 0;
+        let tBar = 0;
+        let hBar = 0;
+        for (const pt of pts1D) {
+          wSum += pt.w;
+          tBar += pt.w * pt.t;
+          hBar += pt.w * pt.h;
+        }
+        if (wSum > 1e-15) {
+          tBar /= wSum;
+          hBar /= wSum;
+          let stt = 0;
+          let sth = 0;
+          for (const pt of pts1D) {
+            const dt = pt.t - tBar;
+            stt += pt.w * dt * dt;
+            sth += pt.w * dt * (pt.h - hBar);
           }
-          if (upper[i + 1].t < tMid) segIdx = i;
+          slope = stt > 1e-12 ? sth / stt : 0;
+          c0 = hBar - slope * tBar;
+        } else {
+          c0 = 0.5 * (hMin + hMax);
         }
-        const q1 = upper[segIdx];
-        const q2 = upper[segIdx + 1];
-        const dt = q2.t - q1.t;
-        if (Math.abs(dt) > 1e-7) {
-          slope = (q2.h - q1.h) / dt;
-          c0 = q1.h - slope * q1.t;
-          contacts = [q1.p, q2.p];
+        contacts = [];
+      } else if (association === 'GE') {
+        const qp = solveGaussianExteriorLineQP(pts1D, Math.max(1e-7, hMax - hMin));
+        slope = qp.slope;
+        c0 = qp.c0;
+        contacts = qp.contactPoints;
+        // Guarantee zero numerical penetration
+        let maxViol = 0;
+        for (const pt of pts1D) {
+          const viol = pt.h - (c0 + slope * pt.t);
+          if (viol > maxViol) maxViol = viol;
         }
+        if (maxViol > 0) c0 += maxViol;
+      } else {
+        // [CE]: Upper convex hull 2-point exterior support line
+        const tMid = 0.5 * (tMin + tMax);
+        const sorted1D = [...pts1D].sort((a, b) => a.t - b.t || b.h - a.h);
+        const upper: Array<{ t: number; h: number; p: Vec3 }> = [];
+        for (const pt of sorted1D) {
+          if (upper.length > 0 && Math.abs(pt.t - upper[upper.length - 1].t) < 1e-6) {
+            continue;
+          }
+          while (upper.length >= 2) {
+            const o = upper[upper.length - 2];
+            const a = upper[upper.length - 1];
+            const cross = (a.t - o.t) * (pt.h - o.h) - (a.h - o.h) * (pt.t - o.t);
+            if (cross >= -1e-10) upper.pop();
+            else break;
+          }
+          upper.push(pt);
+        }
+        c0 = upper[0]?.h ?? 0;
+        contacts = upper[0] ? [upper[0].p] : [[...feat.origin]];
+        if (upper.length >= 2) {
+          let segIdx = 0;
+          for (let i = 0; i < upper.length - 1; i++) {
+            if (upper[i].t <= tMid + 1e-6 && upper[i + 1].t >= tMid - 1e-6) {
+              segIdx = i;
+              break;
+            }
+            if (upper[i + 1].t < tMid) segIdx = i;
+          }
+          const q1 = upper[segIdx];
+          const q2 = upper[segIdx + 1];
+          const dt = q2.t - q1.t;
+          if (Math.abs(dt) > 1e-7) {
+            slope = (q2.h - q1.h) / dt;
+            c0 = q1.h - slope * q1.t;
+            contacts = [q1.p, q2.p];
+          }
+        }
+        // Guarantee zero numerical penetration
+        let maxViol = 0;
+        for (const pt of pts1D) {
+          const viol = pt.h - (c0 + slope * pt.t);
+          if (viol > maxViol) maxViol = viol;
+        }
+        if (maxViol > 0) c0 += maxViol;
       }
-
-      // Guarantee zero numerical penetration
-      let maxViol = 0;
-      for (const pt of pts1D) {
-        const viol = pt.h - (c0 + slope * pt.t);
-        if (viol > maxViol) maxViol = viol;
-      }
-      if (maxViol > 0) c0 += maxViol;
 
       let maxGap = 0;
+      let maxPen = 0;
       for (const pt of pts1D) {
-        const g = c0 + slope * pt.t - pt.h;
-        if (g > maxGap) maxGap = g;
+        const diff = c0 + slope * pt.t - pt.h;
+        if (diff > maxGap) maxGap = diff;
+        if (-diff > maxPen) maxPen = -diff;
       }
 
       // Exact normal strictly perpendicular to pNorm: nRef - slope * tAxis
@@ -1307,11 +1861,13 @@ export function computeAssociatedPlaneDatum(
       const [ae1, ae2] = orthoBasis(assocNormal);
       const assocOrigin = vAdd(feat.origin, vScale(nRef, c0));
       const cosTilt = clamp(Math.abs(vDot(assocNormal, n0)), 0, 1);
-      const tiltDeg = ((Math.acos(cosTilt) / Math.max(1, visualScale)) * 180) / Math.PI;
+      const sinTilt = Math.sqrt(Math.max(0, 1 - cosTilt * cosTilt));
+      const tiltDeg = (Math.atan(sinTilt / Math.max(1e-9, cosTilt * physScale)) * 180) / Math.PI;
 
       return {
         label,
         featId: feat.id,
+        association,
         origin: assocOrigin,
         normal: assocNormal,
         e1: ae1,
@@ -1319,42 +1875,45 @@ export function computeAssociatedPlaneDatum(
         radius: R,
         contactPoints: contacts,
         maxGapMm: maxGap / physScale,
+        maxPenetrationMm: maxPen / physScale,
         tiltDeg,
       };
     }
   }
 
-  // --- ISO 5459 PRIMARY PLANE (3-point exterior tangent tripod support plane) ---
-  const [e1, e2] = orthoBasis(n0);
+  // --- ISO 5459 PRIMARY PLANE ---
+  const e1 = e1Base;
+  const e2 = e2Base;
 
-  // Project deformed vertices into local (u, v, h) coordinates
-  const pts: Array<{ u: number; v: number; h: number; p: Vec3 }> = [];
+  // Project deformed vertices into local (u, v, h) coordinates with area weights
+  const pts: Array<{ u: number; v: number; h: number; w: number; p: Vec3 }> = [];
   let maxH = -Infinity;
   let minH = Infinity;
   for (let i = 0; i < nVerts; i++) {
     const p: Vec3 = [pos[i * 3], pos[i * 3 + 1], pos[i * 3 + 2]];
-    const rel = vSub(p, feat.origin);
-    const u = vDot(rel, e1);
-    const v = vDot(rel, e2);
-    const h = vDot(rel, n0);
+    const h = vDot(vSub(p, feat.origin), n0);
     if (h > maxH) maxH = h;
     if (h < minH) minH = h;
-    pts.push({ u, v, h, p });
+    pts.push({ u: rawUv[i].u, v: rawUv[i].v, h, w: areaWeights[i], p });
   }
 
-  // If undeformed / completely flat, return clean ideal plane with 3 tripod contact marks
+  // If undeformed / completely flat, return clean ideal plane
   if (maxH - minH < 1e-7) {
-    const contactPoints: Vec3[] = [0, 1, 2].map((k) => {
-      const ang = (k / 3) * Math.PI * 2 + 0.4;
-      const rr = R * 0.72;
-      return vAdd(
-        vAdd(feat.origin, vScale(n0, maxH)),
-        vAdd(vScale(e1, rr * Math.cos(ang)), vScale(e2, rr * Math.sin(ang))),
-      );
-    });
+    const contactPoints: Vec3[] =
+      association === 'GM'
+        ? []
+        : [0, 1, 2].map((k) => {
+            const ang = (k / 3) * Math.PI * 2 + 0.4;
+            const rr = R * 0.72;
+            return vAdd(
+              vAdd(feat.origin, vScale(n0, maxH)),
+              vAdd(vScale(e1, rr * Math.cos(ang)), vScale(e2, rr * Math.sin(ang))),
+            );
+          });
     return {
       label,
       featId: feat.id,
+      association,
       origin: vAdd(feat.origin, vScale(n0, maxH)),
       normal: [...n0],
       e1,
@@ -1362,216 +1921,285 @@ export function computeAssociatedPlaneDatum(
       radius: R,
       contactPoints,
       maxGapMm: 0,
+      maxPenetrationMm: 0,
       tiltDeg: 0,
     };
   }
 
-  // Deduplicate coinciding (u, v) points keeping highest outward height h
+  // Deduplicate coinciding (u, v) points while summing area weights and keeping highest outward h
   const quantScale = Math.max(100, 10000 / R);
-  const uvMap = new Map<string, { u: number; v: number; h: number; p: Vec3 }>();
+  const uvMap = new Map<string, { u: number; v: number; h: number; w: number; p: Vec3 }>();
   for (const pt of pts) {
     const key = `${Math.round(pt.u * quantScale)},${Math.round(pt.v * quantScale)}`;
     const prev = uvMap.get(key);
-    if (!prev || pt.h > prev.h) uvMap.set(key, pt);
+    if (!prev) {
+      uvMap.set(key, { ...pt });
+    } else {
+      prev.w += pt.w;
+      if (pt.h > prev.h) {
+        prev.h = pt.h;
+        prev.u = pt.u;
+        prev.v = pt.v;
+        prev.p = pt.p;
+      }
+    }
   }
   const uniq = [...uvMap.values()];
-
-  const fitPlane3 = (
-    p1: { u: number; v: number; h: number },
-    p2: { u: number; v: number; h: number },
-    p3: { u: number; v: number; h: number },
-  ): { a: number; b: number; c0: number; area2: number } | null => {
-    const det = p1.u * (p2.v - p3.v) - p1.v * (p2.u - p3.u) + (p2.u * p3.v - p3.u * p2.v);
-    if (Math.abs(det) < 1e-9) return null;
-    const a = (p1.h * (p2.v - p3.v) + p2.h * (p3.v - p1.v) + p3.h * (p1.v - p2.v)) / det;
-    const b = (p1.u * (p2.h - p3.h) + p2.u * (p3.h - p1.h) + p3.u * (p1.h - p2.h)) / det;
-    const c0 = p1.h - a * p1.u - b * p1.v;
-    return { a, b, c0, area2: Math.abs(det) };
-  };
-
-  const evalMaxViol = (pl: { a: number; b: number; c0: number }): { idx: number; viol: number } => {
-    let worstIdx = -1;
-    let maxViol = 0;
-    for (let i = 0; i < uniq.length; i++) {
-      const pt = uniq[i];
-      const viol = pt.h - (pl.c0 + pl.a * pt.u + pl.b * pt.v);
-      if (viol > maxViol) {
-        maxViol = viol;
-        worstIdx = i;
-      }
-    }
-    return { idx: worstIdx, viol: maxViol };
-  };
-
-  // Compute 2D convex hull to obtain a guaranteed strictly-interior reference point (uRef, vRef)
-  const hull = convexHull2DIndices(uniq);
-  let bestTripod: [number, number, number] | null = null;
-  let bestPlane: { a: number; b: number; c0: number; area2: number } | null = null;
-  let bestViol = Infinity;
-
-  if (hull.length >= 3) {
-    let uMean = 0;
-    let vMean = 0;
-    for (const hi of hull) {
-      uMean += uniq[hi].u;
-      vMean += uniq[hi].v;
-    }
-    uMean /= hull.length;
-    vMean /= hull.length;
-
-    const runDualSimplex = (uRef: number, vRef: number): boolean => {
-      let tripod: [number, number, number] | null = null;
-      let plane: { a: number; b: number; c0: number; area2: number } | null = null;
-      for (let k = 1; k < hull.length - 1; k++) {
-        const i0 = hull[0];
-        const i1 = hull[k];
-        const i2 = hull[k + 1];
-        if (
-          pointIn2DTriangle(
-            uRef,
-            vRef,
-            uniq[i0].u,
-            uniq[i0].v,
-            uniq[i1].u,
-            uniq[i1].v,
-            uniq[i2].u,
-            uniq[i2].v,
-          )
-        ) {
-          const fp = fitPlane3(uniq[i0], uniq[i1], uniq[i2]);
-          if (fp) {
-            tripod = [i0, i1, i2];
-            plane = fp;
-            break;
-          }
-        }
-      }
-      if (!tripod || !plane) return false;
-
-      const visited = new Set<string>();
-      const tripodKey = (t: [number, number, number]) => [...t].sort((x, y) => x - y).join(',');
-      visited.add(tripodKey(tripod));
-
-      for (let iter = 0; iter < 160; iter++) {
-        const { idx: worstIdx, viol: maxViol } = evalMaxViol(plane);
-        if (maxViol < bestViol) {
-          bestViol = maxViol;
-          bestTripod = tripod;
-          bestPlane = plane;
-        }
-        if (worstIdx < 0 || maxViol <= 1e-6) {
-          return true;
-        }
-
-        const curVal = plane.c0 + plane.a * uRef + plane.b * vRef;
-        let nextTripod: [number, number, number] | null = null;
-        let nextPlane: { a: number; b: number; c0: number; area2: number } | null = null;
-        let nextVal = -Infinity;
-
-        for (let slot = 0; slot < 3; slot++) {
-          const cand: [number, number, number] = [tripod[0], tripod[1], tripod[2]];
-          cand[slot] = worstIdx;
-          if (cand[0] === cand[1] || cand[1] === cand[2] || cand[0] === cand[2]) continue;
-          const key = tripodKey(cand);
-          if (visited.has(key)) continue;
-          const q1 = uniq[cand[0]];
-          const q2 = uniq[cand[1]];
-          const q3 = uniq[cand[2]];
-          if (!pointIn2DTriangle(uRef, vRef, q1.u, q1.v, q2.u, q2.v, q3.u, q3.v)) continue;
-          const fp = fitPlane3(q1, q2, q3);
-          if (!fp) continue;
-          const val = fp.c0 + fp.a * uRef + fp.b * vRef;
-          if (val >= curVal - 1e-7 && val > nextVal) {
-            nextVal = val;
-            nextTripod = cand;
-            nextPlane = fp;
-          }
-        }
-
-        if (!nextTripod || !nextPlane) break;
-        visited.add(tripodKey(nextTripod));
-        tripod = nextTripod;
-        plane = nextPlane;
-      }
-
-      const finalCheck = evalMaxViol(plane);
-      if (finalCheck.viol < bestViol) {
-        bestViol = finalCheck.viol;
-        bestTripod = tripod;
-        bestPlane = plane;
-      }
-      return finalCheck.viol <= 1e-5;
-    };
-
-    const offsets: Array<[number, number]> = [
-      [0, 0],
-      [1e-3 * R, 1.3e-3 * R],
-      [-1.1e-3 * R, 0.9e-3 * R],
-      [0.7e-3 * R, -1.4e-3 * R],
-    ];
-    for (const [du, dv] of offsets) {
-      if (runDualSimplex(uMean + du, vMean + dv)) break;
-    }
-
-    if (bestViol > 1e-4 && uniq.length >= 3) {
-      const candSet = new Set<number>(hull);
-      const byH = uniq.map((_, i) => i).sort((a, b) => uniq[b].h - uniq[a].h);
-      for (const idx of byH.slice(0, 18)) candSet.add(idx);
-      const cands = [...candSet].slice(0, 26);
-      let bestRefVal = Infinity;
-      for (let i = 0; i < cands.length; i++) {
-        for (let j = i + 1; j < cands.length; j++) {
-          for (let k = j + 1; k < cands.length; k++) {
-            const aI = cands[i],
-              bI = cands[j],
-              cI = cands[k];
-            const q1 = uniq[aI],
-              q2 = uniq[bI],
-              q3 = uniq[cI];
-            if (!pointIn2DTriangle(uMean, vMean, q1.u, q1.v, q2.u, q2.v, q3.u, q3.v)) continue;
-            const fp = fitPlane3(q1, q2, q3);
-            if (!fp) continue;
-            const refVal = fp.c0 + fp.a * uMean + fp.b * vMean;
-            if (refVal >= bestRefVal) continue;
-            const { viol } = evalMaxViol(fp);
-            if (viol <= 1e-4) {
-              bestRefVal = refVal;
-              bestViol = viol;
-              bestTripod = [aI, bI, cI];
-              bestPlane = fp;
-            }
-          }
-        }
-      }
-    }
-  }
 
   let a = 0;
   let b = 0;
   let c0 = maxH;
   let contactPoints: Vec3[] = [];
 
-  if (bestPlane && bestTripod) {
-    a = bestPlane.a;
-    b = bestPlane.b;
-    c0 = bestPlane.c0;
+  if (association === 'GM') {
+    // [GM] Unconstrained area-weighted Gaussian least-squares mean plane (KMG standard)
+    let wSum = 0;
+    let uBar = 0;
+    let vBar = 0;
+    let hBar = 0;
+    for (const pt of uniq) {
+      wSum += pt.w;
+      uBar += pt.w * pt.u;
+      vBar += pt.w * pt.v;
+      hBar += pt.w * pt.h;
+    }
+    if (wSum > 1e-15) {
+      uBar /= wSum;
+      vBar /= wSum;
+      hBar /= wSum;
+      let suu = 0;
+      let suv = 0;
+      let svv = 0;
+      let suh = 0;
+      let svh = 0;
+      for (const pt of uniq) {
+        const du = pt.u - uBar;
+        const dv = pt.v - vBar;
+        const dh = pt.h - hBar;
+        suu += pt.w * du * du;
+        suv += pt.w * du * dv;
+        svv += pt.w * dv * dv;
+        suh += pt.w * du * dh;
+        svh += pt.w * dv * dh;
+      }
+      const det = suu * svv - suv * suv;
+      if (det > 1e-12 * Math.max(1, R * R * R * R)) {
+        a = (svv * suh - suv * svh) / det;
+        b = (suu * svh - suv * suh) / det;
+      }
+      c0 = hBar - a * uBar - b * vBar;
+    } else {
+      c0 = 0.5 * (minH + maxH);
+    }
+    contactPoints = [];
+  } else if (association === 'GE') {
+    // [GE] ISO 5459:2024 exact exterior Gaussian QP (1, 2, or 3 active contact points)
+    const qp = solveGaussianExteriorPlaneQP(uniq, R, maxH - minH);
+    a = qp.a;
+    b = qp.b;
+    c0 = qp.c0;
     let maxViol = 0;
     for (const pt of pts) {
       const viol = pt.h - (c0 + a * pt.u + b * pt.v);
       if (viol > maxViol) maxViol = viol;
     }
     if (maxViol > 0) c0 += maxViol;
-    contactPoints = [uniq[bestTripod[0]].p, uniq[bestTripod[1]].p, uniq[bestTripod[2]].p];
+    contactPoints = qp.contactPoints;
   } else {
-    const sortedByH = [...pts].sort((x, y) => y.h - x.h);
-    const pTop = sortedByH[0]?.p ?? vAdd(feat.origin, vScale(n0, maxH));
-    contactPoints = [pTop, pTop, pTop];
+    // [CE] ISO 5459:2011 exact exterior 3-point tangent tripod support plane (Prüfplatte)
+    const fitPlane3 = (
+      p1: { u: number; v: number; h: number },
+      p2: { u: number; v: number; h: number },
+      p3: { u: number; v: number; h: number },
+    ): { a: number; b: number; c0: number; area2: number } | null => {
+      const det = p1.u * (p2.v - p3.v) - p1.v * (p2.u - p3.u) + (p2.u * p3.v - p3.u * p2.v);
+      if (Math.abs(det) < 1e-9) return null;
+      const aa = (p1.h * (p2.v - p3.v) + p2.h * (p3.v - p1.v) + p3.h * (p1.v - p2.v)) / det;
+      const bb = (p1.u * (p2.h - p3.h) + p2.u * (p3.h - p1.h) + p3.u * (p1.h - p2.h)) / det;
+      const cc = p1.h - aa * p1.u - bb * p1.v;
+      return { a: aa, b: bb, c0: cc, area2: Math.abs(det) };
+    };
+
+    const evalMaxViol = (pl: { a: number; b: number; c0: number }): { idx: number; viol: number } => {
+      let worstIdx = -1;
+      let maxViol = 0;
+      for (let i = 0; i < uniq.length; i++) {
+        const pt = uniq[i];
+        const viol = pt.h - (pl.c0 + pl.a * pt.u + pl.b * pt.v);
+        if (viol > maxViol) {
+          maxViol = viol;
+          worstIdx = i;
+        }
+      }
+      return { idx: worstIdx, viol: maxViol };
+    };
+
+    const hull = convexHull2DIndices(uniq);
+    let bestTripod: [number, number, number] | null = null;
+    let bestPlane: { a: number; b: number; c0: number; area2: number } | null = null;
+    let bestViol = Infinity;
+
+    if (hull.length >= 3) {
+      let uMean = 0;
+      let vMean = 0;
+      for (const hi of hull) {
+        uMean += uniq[hi].u;
+        vMean += uniq[hi].v;
+      }
+      uMean /= hull.length;
+      vMean /= hull.length;
+
+      const runDualSimplex = (uRef: number, vRef: number): boolean => {
+        let tripod: [number, number, number] | null = null;
+        let plane: { a: number; b: number; c0: number; area2: number } | null = null;
+        for (let k = 1; k < hull.length - 1; k++) {
+          const i0 = hull[0];
+          const i1 = hull[k];
+          const i2 = hull[k + 1];
+          if (
+            pointIn2DTriangle(
+              uRef,
+              vRef,
+              uniq[i0].u,
+              uniq[i0].v,
+              uniq[i1].u,
+              uniq[i1].v,
+              uniq[i2].u,
+              uniq[i2].v,
+            )
+          ) {
+            const fp = fitPlane3(uniq[i0], uniq[i1], uniq[i2]);
+            if (fp) {
+              tripod = [i0, i1, i2];
+              plane = fp;
+              break;
+            }
+          }
+        }
+        if (!tripod || !plane) return false;
+
+        const visited = new Set<string>();
+        const tripodKey = (t: [number, number, number]) => [...t].sort((x, y) => x - y).join(',');
+        visited.add(tripodKey(tripod));
+
+        for (let iter = 0; iter < 160; iter++) {
+          const { idx: worstIdx, viol: maxViol } = evalMaxViol(plane);
+          if (maxViol < bestViol) {
+            bestViol = maxViol;
+            bestTripod = tripod;
+            bestPlane = plane;
+          }
+          if (worstIdx < 0 || maxViol <= 1e-6) {
+            return true;
+          }
+
+          const curVal = plane.c0 + plane.a * uRef + plane.b * vRef;
+          let nextTripod: [number, number, number] | null = null;
+          let nextPlane: { a: number; b: number; c0: number; area2: number } | null = null;
+          let nextVal = -Infinity;
+
+          for (let slot = 0; slot < 3; slot++) {
+            const cand: [number, number, number] = [tripod[0], tripod[1], tripod[2]];
+            cand[slot] = worstIdx;
+            if (cand[0] === cand[1] || cand[1] === cand[2] || cand[0] === cand[2]) continue;
+            const key = tripodKey(cand);
+            if (visited.has(key)) continue;
+            const q1 = uniq[cand[0]];
+            const q2 = uniq[cand[1]];
+            const q3 = uniq[cand[2]];
+            if (!pointIn2DTriangle(uRef, vRef, q1.u, q1.v, q2.u, q2.v, q3.u, q3.v)) continue;
+            const fp = fitPlane3(q1, q2, q3);
+            if (!fp) continue;
+            const val = fp.c0 + fp.a * uRef + fp.b * vRef;
+            if (val >= curVal - 1e-7 && val > nextVal) {
+              nextVal = val;
+              nextTripod = cand;
+              nextPlane = fp;
+            }
+          }
+
+          if (!nextTripod || !nextPlane) break;
+          visited.add(tripodKey(nextTripod));
+          tripod = nextTripod;
+          plane = nextPlane;
+        }
+
+        const finalCheck = evalMaxViol(plane);
+        if (finalCheck.viol < bestViol) {
+          bestViol = finalCheck.viol;
+          bestTripod = tripod;
+          bestPlane = plane;
+        }
+        return finalCheck.viol <= 1e-5;
+      };
+
+      const offsets: Array<[number, number]> = [
+        [0, 0],
+        [1e-3 * R, 1.3e-3 * R],
+        [-1.1e-3 * R, 0.9e-3 * R],
+        [0.7e-3 * R, -1.4e-3 * R],
+      ];
+      for (const [du, dv] of offsets) {
+        if (runDualSimplex(uMean + du, vMean + dv)) break;
+      }
+
+      if (bestViol > 1e-4 && uniq.length >= 3) {
+        const candSet = new Set<number>(hull);
+        const byH = uniq.map((_, i) => i).sort((x, y) => uniq[y].h - uniq[x].h);
+        for (const idx of byH.slice(0, 18)) candSet.add(idx);
+        const cands = [...candSet].slice(0, 26);
+        let bestRefVal = Infinity;
+        for (let i = 0; i < cands.length; i++) {
+          for (let j = i + 1; j < cands.length; j++) {
+            for (let k = j + 1; k < cands.length; k++) {
+              const aI = cands[i],
+                bI = cands[j],
+                cI = cands[k];
+              const q1 = uniq[aI],
+                q2 = uniq[bI],
+                q3 = uniq[cI];
+              if (!pointIn2DTriangle(uMean, vMean, q1.u, q1.v, q2.u, q2.v, q3.u, q3.v)) continue;
+              const fp = fitPlane3(q1, q2, q3);
+              if (!fp) continue;
+              const refVal = fp.c0 + fp.a * uMean + fp.b * vMean;
+              if (refVal >= bestRefVal) continue;
+              const { viol } = evalMaxViol(fp);
+              if (viol <= 1e-4) {
+                bestRefVal = refVal;
+                bestViol = viol;
+                bestTripod = [aI, bI, cI];
+                bestPlane = fp;
+              }
+            }
+          }
+        }
+      }
+    }
+
+    if (bestPlane && bestTripod) {
+      a = bestPlane.a;
+      b = bestPlane.b;
+      c0 = bestPlane.c0;
+      let maxViol = 0;
+      for (const pt of pts) {
+        const viol = pt.h - (c0 + a * pt.u + b * pt.v);
+        if (viol > maxViol) maxViol = viol;
+      }
+      if (maxViol > 0) c0 += maxViol;
+      contactPoints = [uniq[bestTripod[0]].p, uniq[bestTripod[1]].p, uniq[bestTripod[2]].p];
+    } else {
+      const sortedByH = [...pts].sort((x, y) => y.h - x.h);
+      const pTop = sortedByH[0]?.p ?? vAdd(feat.origin, vScale(n0, maxH));
+      contactPoints = [pTop, pTop, pTop];
+    }
   }
 
   let maxGap = 0;
+  let maxPen = 0;
   for (const pt of pts) {
-    const g = c0 + a * pt.u + b * pt.v - pt.h;
-    if (g > maxGap) maxGap = g;
+    const diff = c0 + a * pt.u + b * pt.v - pt.h;
+    if (diff > maxGap) maxGap = diff;
+    if (-diff > maxPen) maxPen = -diff;
   }
 
   // Plane equation in world space: h = c0 + a*u + b*v  => normal proportional to n0 - a*e1 - b*e2
@@ -1583,6 +2211,7 @@ export function computeAssociatedPlaneDatum(
   return {
     label,
     featId: feat.id,
+    association,
     origin: assocOrigin,
     normal: assocNormal,
     e1: ae1,
@@ -1590,14 +2219,18 @@ export function computeAssociatedPlaneDatum(
     radius: R,
     contactPoints,
     maxGapMm: maxGap / physScale,
+    maxPenetrationMm: maxPen / physScale,
     tiltDeg: (realTiltRad * 180) / Math.PI,
   };
 }
 
 /**
- * DIN EN ISO 5459 Associated Axis/Cylinder Datum (Hüllzylinder / Pferchzylinder + ideale Bezugsachse).
+ * DIN EN ISO 5459 Associated Axis/Cylinder Datum:
+ * - `[CE]`: Minimum Circumscribed (shaft) / Maximum Inscribed (bore) cylinder (Hüll-/Pferchzylinder).
+ * - `[GE]`: Gaussian outside-material cylinder (min squared radial gaps subject to exterior containment).
+ * - `[GM]`: Unconstrained KMG Gaussian least-squares cylinder (mean axis + mean radius).
  * If `fixedAxisDir` is given (e.g. secondary datum axis constrained strictly ⊥ primary datum plane A),
- * locks orientation to `fixedAxisDir` while fitting the cylinder's real shifted centerline position.
+ * locks orientation to `fixedAxisDir` while optimizing the cylinder centerline position.
  */
 export function computeAssociatedAxisDatum(
   label: DatumLabel,
@@ -1609,6 +2242,7 @@ export function computeAssociatedAxisDatum(
   assocCtx?: AssocDrfContext | null,
   datums?: DatumMap,
   fixedAxisDir?: Vec3,
+  association: DatumAssociationType = DEFAULT_DATUM_ASSOCIATION,
 ): AssociatedAxisDatum | null {
   const cyl =
     feat.type === 'axis' && feat.parentId
@@ -1618,9 +2252,11 @@ export function computeAssociatedAxisDatum(
 
   const axMin = cyl.axialMin;
   const axMax = cyl.axialMax;
+  const midS = 0.5 * (axMin + axMax);
+  const cylLen = Math.max(1, axMax - axMin);
   const prof = prepareAxisProfile(cyl, model, tolerances, state, visualScale, assocCtx, datums);
 
-  // Fit straight line through deformed centerline samples
+  // Baseline OLS centerline fit through deformed centerline samples
   const samples: Array<{ s: number; p: Vec3 }> = [];
   for (let k = 0; k <= 10; k++) {
     const s = axMin + (k / 10) * (axMax - axMin);
@@ -1641,9 +2277,9 @@ export function computeAssociatedAxisDatum(
   meanS /= n;
   const meanP: Vec3 = [mx / n, my / n, mz / n];
 
-  let assocAxis: Vec3;
+  let initAxis: Vec3;
   if (fixedAxisDir) {
-    assocAxis = vUnit(alignSign(fixedAxisDir, cyl.axis));
+    initAxis = vUnit(alignSign(fixedAxisDir, cyl.axis));
   } else {
     let denom = 0;
     let dx = 0;
@@ -1656,52 +2292,157 @@ export function computeAssociatedAxisDatum(
       dy += ds * (sp.p[1] - meanP[1]);
       dz += ds * (sp.p[2] - meanP[2]);
     }
-    assocAxis =
+    initAxis =
       denom > 1e-8
         ? vUnit(alignSign([dx / denom, dy / denom, dz / denom], cyl.axis))
         : vUnit(cyl.axis);
   }
 
-  // Reference origin at s = 0 so `origin + axis * axialMin/Max` land exactly on the two cylinder end faces
-  const assocOrigin = vSub(meanP, vScale(assocAxis, meanS));
-
-  // Compute circumscribed (shaft) or inscribed (bore) radius over deformed vertices
   const def = deformFaceMesh(cyl, model, tolerances, state, visualScale, assocCtx, datums);
+  const physScale = Math.max(1e-6, def.effectiveVisualScale ?? visualScale);
   const pos = def.positions;
   const nVerts = pos.length / 3;
-  let extR = cyl.isInternal ? Infinity : 0;
-  let maxDevVisual = 0;
   const nomR = cyl.radius ?? 10;
 
+  // Express deformed cylinder vertices in local (x, y, dz) frame around (cyl.origin, aRef)
+  const aRef = fixedAxisDir ? vUnit(alignSign(fixedAxisDir, cyl.axis)) : vUnit(cyl.axis);
+  const [e1, e2] = orthoBasis(aRef);
+  const relMid = vSub(meanP, cyl.origin);
+  const zRef = vDot(relMid, aRef);
+  const cx0 = vDot(relMid, e1);
+  const cy0 = vDot(relMid, e2);
+  const aDot = Math.max(0.25, vDot(initAxis, aRef));
+  const sx0 = fixedAxisDir ? 0 : vDot(initAxis, e1) / aDot;
+  const sy0 = fixedAxisDir ? 0 : vDot(initAxis, e2) / aDot;
+
+  // Subsample stride only during optimization if cylinder has very dense STEP triangulation
+  const stride = nVerts > 360 ? Math.floor(nVerts / 320) : 1;
+  const optX: number[] = [];
+  const optY: number[] = [];
+  const optDz: number[] = [];
+  let rMin0 = Infinity;
+  let rMax0 = 0;
+  for (let i = 0; i < nVerts; i += stride) {
+    const p: Vec3 = [pos[i * 3], pos[i * 3 + 1], pos[i * 3 + 2]];
+    const rel = vSub(p, cyl.origin);
+    const dz = vDot(rel, aRef) - zRef;
+    const vx = vDot(rel, e1);
+    const vy = vDot(rel, e2);
+    optX.push(vx);
+    optY.push(vy);
+    optDz.push(dz);
+    const r0 = Math.hypot(vx - (cx0 + sx0 * dz), vy - (cy0 + sy0 * dz));
+    if (r0 < rMin0) rMin0 = r0;
+    if (r0 > rMax0) rMax0 = r0;
+  }
+
+  let bestCx = cx0;
+  let bestCy = cy0;
+  let bestSx = sx0;
+  let bestSy = sy0;
+  const devSpan = Math.max(0, rMax0 - rMin0);
+
+  if (optX.length >= 6 && devSpan > 1e-6) {
+    const nOpt = optX.length;
+    const evalCyl = (params: number[]): number => {
+      const cx = params[0];
+      const cy = params[1];
+      const sx = fixedAxisDir ? 0 : params[2];
+      const sy = fixedAxisDir ? 0 : params[3];
+      let rMin = Infinity;
+      let rMax = 0;
+      let rSum = 0;
+      let rSqSum = 0;
+      for (let i = 0; i < nOpt; i++) {
+        const dx = optX[i] - (cx + sx * optDz[i]);
+        const dy = optY[i] - (cy + sy * optDz[i]);
+        const r = Math.hypot(dx, dy);
+        if (r < rMin) rMin = r;
+        if (r > rMax) rMax = r;
+        rSum += r;
+        rSqSum += r * r;
+      }
+      if (association === 'CE') {
+        return cyl.isInternal ? -rMin : rMax;
+      }
+      const rMean = rSum / nOpt;
+      const variance = Math.max(0, rSqSum / nOpt - rMean * rMean);
+      if (association === 'GM') {
+        return variance;
+      }
+      // [GE]: mean squared radial gap to bounding cylinder = variance + (bound - rMean)^2
+      const bound = cyl.isInternal ? rMin : rMax;
+      const shift = bound - rMean;
+      return variance + shift * shift;
+    };
+
+    const stepPos = Math.max(1e-4, devSpan * 0.45);
+    const stepSlope = Math.max(1e-5, (devSpan / cylLen) * 0.6);
+    const solved = fixedAxisDir
+      ? nelderMeadMinimize([cx0, cy0], [stepPos, stepPos], evalCyl, 40)
+      : nelderMeadMinimize([cx0, cy0, sx0, sy0], [stepPos, stepPos, stepSlope, stepSlope], evalCyl, 55);
+    bestCx = solved[0];
+    bestCy = solved[1];
+    if (!fixedAxisDir) {
+      bestSx = solved[2];
+      bestSy = solved[3];
+    }
+  }
+
+  const assocAxis = fixedAxisDir
+    ? aRef
+    : vUnit(alignSign(vAdd(aRef, vAdd(vScale(e1, bestSx), vScale(e2, bestSy))), cyl.axis));
+  const axisMidPt = vAdd(
+    cyl.origin,
+    vAdd(vScale(aRef, zRef), vAdd(vScale(e1, bestCx), vScale(e2, bestCy))),
+  );
+  // Reference origin at s = 0 so `origin + axis * axialMin/Max` land exactly on the two cylinder end faces
+  const assocOrigin = vSub(axisMidPt, vScale(assocAxis, midS));
+
+  // Evaluate final exact radius & max deviation across ALL vertices
+  let extR = cyl.isInternal ? Infinity : 0;
+  let sumR = 0;
+  const radii = new Float64Array(nVerts);
   for (let i = 0; i < nVerts; i++) {
     const p: Vec3 = [pos[i * 3], pos[i * 3 + 1], pos[i * 3 + 2]];
-    const rel = vSub(p, meanP);
+    const rel = vSub(p, axisMidPt);
     const along = vDot(rel, assocAxis);
     const perp = vSub(rel, vScale(assocAxis, along));
     const r = Math.hypot(perp[0], perp[1], perp[2]);
+    radii[i] = r;
+    sumR += r;
     if (cyl.isInternal) {
       if (r < extR) extR = r;
     } else {
       if (r > extR) extR = r;
     }
-    const dev = Math.abs(r - nomR);
+  }
+
+  const meanR = nVerts > 0 ? sumR / nVerts : nomR;
+  let finalR = association === 'GM' ? meanR : extR;
+  if (!Number.isFinite(finalR) || finalR <= 0) finalR = nomR;
+
+  let maxDevVisual = 0;
+  for (let i = 0; i < nVerts; i++) {
+    const dev = Math.abs(radii[i] - finalR);
     if (dev > maxDevVisual) maxDevVisual = dev;
   }
 
-  if (!Number.isFinite(extR) || extR <= 0) extR = nomR;
   const cosTilt = clamp(Math.abs(vDot(assocAxis, cyl.axis)), 0, 1);
-  const tiltDeg = ((Math.acos(cosTilt) / Math.max(1, visualScale)) * 180) / Math.PI;
+  const sinTilt = Math.sqrt(Math.max(0, 1 - cosTilt * cosTilt));
+  const tiltDeg = (Math.atan(sinTilt / Math.max(1e-9, cosTilt * physScale)) * 180) / Math.PI;
 
   return {
     label,
     featId: feat.id,
+    association,
     origin: assocOrigin,
     axis: assocAxis,
-    radius: extR,
+    radius: finalR,
     axialMin: axMin,
     axialMax: axMax,
     isInternal: cyl.isInternal,
-    maxDeviationMm: maxDevVisual / Math.max(1e-6, visualScale),
+    maxDeviationMm: maxDevVisual / physScale,
     tiltDeg,
   };
 }
@@ -1709,7 +2450,7 @@ export function computeAssociatedAxisDatum(
 /**
  * Hierarchically compute all assigned Associated Datums (A -> B -> C) per DIN EN ISO 5459.
  * Secondary & tertiary datums automatically obey orientation precedence from higher-ranking datums
- * (e.g. secondary plane B ⊥ A with 2-point contact, secondary axis B ⊥ A, tertiary plane C ⊥ A,B with 1-point contact).
+ * while honoring each datum's chosen association criterion (`[CE]`, `[GE]`, or `[GM]`).
  */
 export function computeAllAssociatedDatums(
   model: CadModel,
@@ -1717,6 +2458,7 @@ export function computeAllAssociatedDatums(
   tolerances: ToleranceSpec[],
   state: DeformState,
   visualScale = 1.0,
+  datumAssociations?: Partial<DatumAssociationMap>,
 ): AssocDrfContext {
   const ctx: AssocDrfContext = {
     planes: [],
@@ -1724,6 +2466,7 @@ export function computeAllAssociatedDatums(
     planesByLabel: {},
     axesByLabel: {},
     datums: { ...datums },
+    datumAssociations: datumAssociations ? { ...datumAssociations } : undefined,
   };
 
   for (const lbl of ['A', 'B', 'C'] as DatumLabel[]) {
@@ -1731,6 +2474,7 @@ export function computeAllAssociatedDatums(
     if (!fid) continue;
     const feat = model.features.find((f) => f.id === fid);
     if (!feat) continue;
+    const assocCriterion = datumAssociations?.[lbl] ?? DEFAULT_DATUM_ASSOCIATION;
 
     if (feat.type === 'plane') {
       let constraint:
@@ -1771,6 +2515,7 @@ export function computeAllAssociatedDatums(
         ctx,
         datums,
         constraint,
+        assocCriterion,
       );
       if (ap) {
         ctx.planes.push(ap);
@@ -1801,6 +2546,7 @@ export function computeAllAssociatedDatums(
         ctx,
         datums,
         fixedAxisDir,
+        assocCriterion,
       );
       if (aa) {
         ctx.axes.push(aa);

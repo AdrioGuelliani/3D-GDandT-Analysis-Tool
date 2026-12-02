@@ -1,5 +1,13 @@
 import type { CadModel, SurfaceType } from '../cad/types';
-import type { DatumLabel, ToleranceCategory, ToleranceSpec, ToleranceType } from './types';
+import {
+  DEFAULT_DATUM_ASSOCIATION,
+  type DatumAssociationMap,
+  type DatumAssociationType,
+  type DatumLabel,
+  type ToleranceCategory,
+  type ToleranceSpec,
+  type ToleranceType,
+} from './types';
 
 export interface ToleranceMeta {
   type: ToleranceType;
@@ -278,8 +286,62 @@ export function drawCanvasTolSymbol(
   ctx.restore();
 }
 
+export interface DatumAssociationMeta {
+  code: DatumAssociationType;
+  shortLabel: string;
+  compactDe: string;
+  nameDe: string;
+  normRef: string;
+  description: string;
+}
+
+export const DATUM_ASSOC_ORDER: DatumAssociationType[] = ['CE', 'GE', 'GM'];
+
+export const DATUM_ASSOC_META: Record<DatumAssociationType, DatumAssociationMeta> = {
+  CE: {
+    code: 'CE',
+    shortLabel: '[CE]',
+    compactDe: 'Prüfplatte',
+    nameDe: 'Prüfplatte (Minimax außen)',
+    normRef: 'ISO 5459:2011',
+    description:
+      'Materialaußenseitige Minimax-Ersatzgeometrie: berührt 3/2/1 äußerste Hochpunkte bzw. Hüll-/Pferchzylinder.',
+  },
+  GE: {
+    code: 'GE',
+    shortLabel: '[GE]',
+    compactDe: 'ISO 2024',
+    nameDe: 'Gauß außen',
+    normRef: 'ISO 5459:2024',
+    description:
+      'Kleinste Fehlerquadrate unter der Bedingung außerhalb des Materials (1–3 Hochpunkte, robust gegen Kantengrate).',
+  },
+  GM: {
+    code: 'GM',
+    shortLabel: '[GM]',
+    compactDe: 'KMG-Gauß',
+    nameDe: 'KMG-Ausgleichsgeometrie',
+    normRef: 'ISO 5459 [GM]',
+    description:
+      'Freie Gauß-Ausgleichsebene/-achse ohne Materialbedingung: schneidet durch die reale Fläche, kein Auflagerkontakt.',
+  },
+};
+
+/** Format a datum reference for DIN EN ISO 5459 tolerance indicators (e.g. "A", "A[GE]", "A[GM]"). */
+export function formatDatumRef(
+  label: DatumLabel,
+  datumAssociations?: Partial<DatumAssociationMap>,
+): string {
+  const assoc = datumAssociations?.[label] ?? DEFAULT_DATUM_ASSOCIATION;
+  return assoc === 'CE' ? label : `${label}[${assoc}]`;
+}
+
 /** Inline-editable DIN EN ISO 1101 Feature Control Frame HTML. */
-export function htmlEditableFcfFrame(spec: ToleranceSpec, model: CadModel): string {
+export function htmlEditableFcfFrame(
+  spec: ToleranceSpec,
+  model: CadModel,
+  datumAssociations?: Partial<DatumAssociationMap>,
+): string {
   const feat = model.features.find((f) => f.id === spec.targetId);
   const meta = TOL_META[spec.type];
   const dia = feat && usesDiameterZone(spec.type, feat.type) ? '⌀' : '';
@@ -288,10 +350,13 @@ export function htmlEditableFcfFrame(spec: ToleranceSpec, model: CadModel): stri
     ? ''
     : spec.datums.length > 0
       ? spec.datums
-          .map(
-            (d) =>
-              `<button type="button" class="fcf-cell fcf-datum" data-edit="datums" data-tol-id="${spec.id}" title="Bezugssystem bearbeiten">${d}</button>`,
-          )
+          .map((d) => {
+            const assoc = datumAssociations?.[d] ?? DEFAULT_DATUM_ASSOCIATION;
+            const assocMeta = DATUM_ASSOC_META[assoc];
+            const txt = formatDatumRef(d, datumAssociations);
+            const gmCls = assoc === 'GM' ? ' fcf-datum-gm' : '';
+            return `<button type="button" class="fcf-cell fcf-datum${gmCls}" data-edit="datums" data-tol-id="${spec.id}" title="Bezug ${d}${assocMeta.shortLabel} – ${assocMeta.nameDe} (${assocMeta.normRef}) · klicken zum Bearbeiten">${txt}</button>`;
+          })
           .join('')
       : `<button type="button" class="fcf-cell fcf-datum fcf-missing" data-edit="datums" data-tol-id="${spec.id}" title="Bezug zuweisen">?</button>`;
 

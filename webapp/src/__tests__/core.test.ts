@@ -23,6 +23,7 @@ import {
   runAssemblyChainSimulation,
 } from '../gdt/assemblyChain';
 import { computeCombinedEnvelope } from '../gdt/combinedEnvelope';
+import { formatDatumRef, htmlEditableFcfFrame } from '../gdt/dinSymbols';
 import {
   analyzeDrf,
   getDatumFormIssues,
@@ -32,13 +33,14 @@ import {
 } from '../gdt/dofValidator';
 import {
   computeAllAssociatedDatums,
+  computeAssociatedAxisDatum,
   computeAssociatedPlaneDatum,
   deformFaceMesh,
   evaluateDeformedAxisPoint,
   resolveToleranceZoneFrame,
 } from '../gdt/kinematics';
 import { runSdtSimulation } from '../gdt/sdtSolver';
-import type { AssemblyMate, DatumMap, DeformState, ToleranceSpec } from '../gdt/types';
+import type { AssemblyMate, DatumAssociationMap, DatumMap, DeformState, ToleranceSpec } from '../gdt/types';
 import {
   cloneProjectRecord,
   createProjectId,
@@ -1048,6 +1050,290 @@ describe('Coupled ISO 1101 / ISO 5459 Kinematics & 5 Reference Scenarios', () =>
       const perp = vSub(rel, vScale(zfPos.axis, vDot(rel, zfPos.axis)));
       expect(vNorm(perp)).toBeLessThan(zRadVis);
     }
+  });
+});
+
+describe('ISO 5459 Datum Association Criteria ([CE], [GE], [GM])', () => {
+  const ASSOC_STATE: DeformState = {
+    ...DEFAULT_DEFORM,
+    phase: 0.22,
+    strength: 0.95,
+    ampScale: 85,
+    wave: 0.95,
+    tilt: 0.8,
+    axisBend: 0.85,
+    generalDevMm: 0.06,
+  };
+
+  it('Primary plane [CE], [GE], and [GM] obey exact ISO 5459 material constraints, optimality, and ampScale invariance', () => {
+    const model = createSimpleCylinderModel();
+    const fBot = model.features.find((f) => f.id === 'F003')!;
+    const tols: ToleranceSpec[] = [
+      { id: 'T1', targetId: 'F003', type: 'flatness', valueMm: 0.025, datums: [], active: true },
+    ];
+    const VIS = 85;
+    const def = deformFaceMesh(fBot, model, tols, ASSOC_STATE, VIS);
+    const pos = def.positions;
+
+    const apCE = computeAssociatedPlaneDatum('A', fBot, model, tols, ASSOC_STATE, VIS, null, undefined, undefined, 'CE')!;
+    const apGE = computeAssociatedPlaneDatum('A', fBot, model, tols, ASSOC_STATE, VIS, null, undefined, undefined, 'GE')!;
+    const apGM = computeAssociatedPlaneDatum('A', fBot, model, tols, ASSOC_STATE, VIS, null, undefined, undefined, 'GM')!;
+
+    expect(apCE.association).toBe('CE');
+    expect(apGE.association).toBe('GE');
+    expect(apGM.association).toBe('GM');
+
+    // Contact points: CE has 3 exterior peaks, GE has 1-3 active KKT peaks, GM has 0 contacts
+    expect(apCE.contactPoints.length).toBe(3);
+    expect(apGE.contactPoints.length).toBeGreaterThanOrEqual(1);
+    expect(apGE.contactPoints.length).toBeLessThanOrEqual(3);
+    expect(apGM.contactPoints.length).toBe(0);
+
+    // Zero material penetration for both CE and GE; GM must strictly cut through the surface (both gap > 0 and pen > 0)!
+    expect(apCE.maxPenetrationMm).toBeLessThan(1e-4);
+    expect(apGE.maxPenetrationMm).toBeLessThan(1e-4);
+    expect(apGM.maxGapMm).toBeGreaterThan(0.001);
+    expect(apGM.maxPenetrationMm).toBeGreaterThan(0.001);
+
+    // Every deformed vertex lies behind CE and GE planes
+    let gmAbove = 0;
+    let gmBelow = 0;
+    for (let i = 0; i < pos.length; i += 3) {
+      const p: [number, number, number] = [pos[i], pos[i + 1], pos[i + 2]];
+      expect(vDot(vSub(p, apCE.origin), apCE.normal)).toBeLessThanOrEqual(1e-3);
+      expect(vDot(vSub(p, apGE.origin), apGE.normal)).toBeLessThanOrEqual(1e-3);
+      const sdGm = vDot(vSub(p, apGM.origin), apGM.normal);
+      if (sdGm > 1e-4) gmAbove++;
+      if (sdGm < -1e-4) gmBelow++;
+    }
+    expect(gmAbove).toBeGreaterThan(5);
+    expect(gmBelow).toBeGreaterThan(5);
+
+    // Every GE active contact point sits strictly on the GE plane (zero floating contacts)
+    for (const cp of apGE.contactPoints) {
+      expect(Math.abs(vDot(vSub(cp, apGE.origin), apGE.normal))).toBeLessThan(1e-3);
+    }
+
+    // Verify Gaussian optimality hierarchy: MSE(GM) < MSE(GE) <= MSE(CE)
+    const mseFor = (ap: typeof apCE): number => {
+      let s = 0;
+      const nv = pos.length / 3;
+      for (let i = 0; i < pos.length; i += 3) {
+        const p: [number, number, number] = [pos[i], pos[i + 1], pos[i + 2]];
+        const d = vDot(vSub(p, ap.origin), ap.normal);
+        s += d * d;
+      }
+      return s / nv;
+    };
+    const mseGM = mseFor(apGM);
+    const mseGE = mseFor(apGE);
+    const mseCE = mseFor(apCE);
+    expect(mseGM).toBeLessThan(mseGE);
+    expect(mseGE).toBeLessThanOrEqual(mseCE + 1e-6);
+
+    // Physical scale invariance: tiltDeg and maxGapMm remain invariant between visScale=50 and visScale=200
+    const dm: DatumMap = { A: 'F003', B: null, C: null };
+    for (const mode of ['CE', 'GE', 'GM'] as const) {
+      const a50 = computeAssociatedPlaneDatum('A', fBot, model, tols, ASSOC_STATE, 50, null, dm, undefined, mode)!;
+      const a200 = computeAssociatedPlaneDatum('A', fBot, model, tols, ASSOC_STATE, 200, null, dm, undefined, mode)!;
+      expect(a50.tiltDeg).toBeCloseTo(a200.tiltDeg, 3);
+      expect(a50.maxGapMm).toBeCloseTo(a200.maxGapMm, 4);
+      expect(a50.maxPenetrationMm).toBeCloseTo(a200.maxPenetrationMm, 4);
+    }
+  });
+
+  it('Switching Datum A between [CE], [GE], and [GM] updates coupled ⫽ parallelism zone live', () => {
+    const model = createSimpleCylinderModel();
+    const fTop = model.features.find((f) => f.id === 'F002')!;
+    const datums: DatumMap = { A: 'F003', B: null, C: null };
+    const tols: ToleranceSpec[] = [
+      { id: 'T1', targetId: 'F002', type: 'parallelism', valueMm: 0.03, datums: ['A'], active: true },
+    ];
+
+    const assocCE = computeAllAssociatedDatums(model, datums, tols, ASSOC_STATE, 85, { A: 'CE' });
+    const assocGE = computeAllAssociatedDatums(model, datums, tols, ASSOC_STATE, 85, { A: 'GE' });
+    const assocGM = computeAllAssociatedDatums(model, datums, tols, ASSOC_STATE, 85, { A: 'GM' });
+
+    const zfCE = resolveToleranceZoneFrame('parallelism', ['A'], fTop, model, assocCE);
+    const zfGE = resolveToleranceZoneFrame('parallelism', ['A'], fTop, model, assocGE);
+    const zfGM = resolveToleranceZoneFrame('parallelism', ['A'], fTop, model, assocGM);
+
+    // Zone axis must strictly lock onto each criterion's live associated datum plane normal
+    expect(Math.abs(vDot(zfCE.axis, assocCE.planesByLabel.A!.normal))).toBeCloseTo(1.0, 6);
+    expect(Math.abs(vDot(zfGE.axis, assocGE.planesByLabel.A!.normal))).toBeCloseTo(1.0, 6);
+    expect(Math.abs(vDot(zfGM.axis, assocGM.planesByLabel.A!.normal))).toBeCloseTo(1.0, 6);
+
+    // GM plane origin shifts inward into the deformed material compared to exterior CE plane!
+    const ceShiftZ = assocCE.planesByLabel.A!.origin[2];
+    const gmShiftZ = assocGM.planesByLabel.A!.origin[2];
+    // For bottom plane F003 (normal -Z), exterior CE lies at more negative Z than mean GM
+    expect(ceShiftZ).toBeLessThan(gmShiftZ - 0.1);
+  });
+
+  it('Mixed hierarchical 3-2-1 DRF (A[GM] | B[GE] | C[GM]) preserves strict mutual orthogonality', () => {
+    const makeQuadPlane = (
+      id: string,
+      origin: [number, number, number],
+      normal: [number, number, number],
+      e1: [number, number, number],
+      e2: [number, number, number],
+      hx: number,
+      hy: number,
+    ): CadFeature => {
+      const segs = 12;
+      const pos: number[] = [];
+      const nrm: number[] = [];
+      const idx: number[] = [];
+      for (let iy = 0; iy <= segs; iy++) {
+        const ty = -1 + (2 * iy) / segs;
+        for (let ix = 0; ix <= segs; ix++) {
+          const tx = -1 + (2 * ix) / segs;
+          const p = vAdd(origin, vAdd(vScale(e1, tx * hx), vScale(e2, ty * hy)));
+          pos.push(p[0], p[1], p[2]);
+          nrm.push(normal[0], normal[1], normal[2]);
+        }
+      }
+      const stride = segs + 1;
+      for (let iy = 0; iy < segs; iy++) {
+        for (let ix = 0; ix < segs; ix++) {
+          const a = iy * stride + ix;
+          const b = a + 1;
+          const c = a + stride;
+          const d = c + 1;
+          idx.push(a, b, d, a, d, c);
+        }
+      }
+      return {
+        id,
+        name: id,
+        partName: 'Block',
+        type: 'plane',
+        selectable: true,
+        derived: false,
+        origin,
+        axis: normal,
+        radius: Math.hypot(hx, hy),
+        axialMin: 0,
+        axialMax: 0,
+        area: 4 * hx * hy,
+        isInternal: false,
+        bbox: [origin[0] - hx, origin[1] - hy, origin[2], origin[0] + hx, origin[1] + hy, origin[2]],
+        mesh: {
+          positions: new Float32Array(pos),
+          normals: new Float32Array(nrm),
+          indices: new Uint32Array(idx),
+        },
+      };
+    };
+
+    const pA = makeQuadPlane('F001', [0, 0, 0], [0, 0, -1], [1, 0, 0], [0, -1, 0], 40, 30);
+    const pB = makeQuadPlane('F002', [0, -30, 10], [0, -1, 0], [1, 0, 0], [0, 0, 1], 40, 10);
+    const pC = makeQuadPlane('F003', [-40, 0, 10], [-1, 0, 0], [0, 1, 0], [0, 0, 1], 30, 10);
+    const model: CadModel = {
+      id: 'mixed_drf',
+      name: 'Mixed DRF Block',
+      source: 'builtin',
+      partNames: ['Block'],
+      features: [pA, pB, pC],
+      bbox: [-40, -30, 0, 40, 30, 20],
+      center: [0, 0, 10],
+      diag: 102,
+    };
+    const datums: DatumMap = { A: 'F001', B: 'F002', C: 'F003' };
+    const assocs: DatumAssociationMap = { A: 'GM', B: 'GE', C: 'GM' };
+    const ctx = computeAllAssociatedDatums(model, datums, [], ASSOC_STATE, 80, assocs);
+
+    const apA = ctx.planesByLabel.A!;
+    const apB = ctx.planesByLabel.B!;
+    const apC = ctx.planesByLabel.C!;
+
+    expect(apA.contactPoints.length).toBe(0);
+    expect(apB.contactPoints.length).toBeGreaterThanOrEqual(1);
+    expect(apB.contactPoints.length).toBeLessThanOrEqual(2);
+    expect(apB.maxPenetrationMm).toBeLessThan(1e-4);
+    expect(apC.contactPoints.length).toBe(0);
+
+    // Strict mutual orthogonality across A -> B -> C regardless of association criteria
+    expect(Math.abs(vDot(apA.normal, apB.normal))).toBeLessThan(1e-6);
+    expect(Math.abs(vDot(apA.normal, apC.normal))).toBeLessThan(1e-6);
+    expect(Math.abs(vDot(apB.normal, apC.normal))).toBeLessThan(1e-6);
+  });
+
+  it('Cylinder/axis datum distinguishes [CE] Hüll-/Pferchzylinder, [GE] Gauß außen, and [GM] KMG-Gauß-Zylinder', () => {
+    // External shaft cylinder on simple cylinder model
+    const cylModel = createSimpleCylinderModel();
+    const aShaft = cylModel.features.find((f) => f.id === 'A001')!;
+    const aaShaftCE = computeAssociatedAxisDatum('A', aShaft, cylModel, [], ASSOC_STATE, 85, null, undefined, undefined, 'CE')!;
+    const aaShaftGE = computeAssociatedAxisDatum('A', aShaft, cylModel, [], ASSOC_STATE, 85, null, undefined, undefined, 'GE')!;
+    const aaShaftGM = computeAssociatedAxisDatum('A', aShaft, cylModel, [], ASSOC_STATE, 85, null, undefined, undefined, 'GM')!;
+
+    expect(aaShaftCE.association).toBe('CE');
+    expect(aaShaftGE.association).toBe('GE');
+    expect(aaShaftGM.association).toBe('GM');
+    // For an external shaft, GM mean radius must be strictly smaller than exterior circumscribed CE/GE radii
+    expect(aaShaftGM.radius).toBeLessThan(aaShaftCE.radius);
+    expect(aaShaftGM.radius).toBeLessThan(aaShaftGE.radius);
+    // CE (Minimum Circumscribed Cylinder) must have radius <= GE's exterior radius (within numerical tolerance)
+    expect(aaShaftCE.radius).toBeLessThanOrEqual(aaShaftGE.radius + 1e-3);
+
+    // Internal bore cylinder on flange assembly model
+    const flange = createFlangeAssemblyModel();
+    const aBore = flange.features.find((f) => f.id === 'A002')!;
+    const aaBoreCE = computeAssociatedAxisDatum('B', aBore, flange, [], ASSOC_STATE, 85, null, undefined, undefined, 'CE')!;
+    const aaBoreGM = computeAssociatedAxisDatum('B', aBore, flange, [], ASSOC_STATE, 85, null, undefined, undefined, 'GM')!;
+    // For an internal bore, GM mean radius must be strictly larger than inscribed Pferchzylinder radius CE
+    expect(aaBoreGM.radius).toBeGreaterThan(aaBoreCE.radius);
+  });
+
+  it('Formats DIN EN ISO 5459 FCF modifiers (A, A[GE], A[GM]) and round-trips datumAssociations in projectStore', () => {
+    const assocs: DatumAssociationMap = { A: 'GM', B: 'GE', C: 'CE' };
+    expect(formatDatumRef('A', assocs)).toBe('A[GM]');
+    expect(formatDatumRef('B', assocs)).toBe('B[GE]');
+    expect(formatDatumRef('C', assocs)).toBe('C');
+
+    const model = createSimpleCylinderModel();
+    const tol: ToleranceSpec = {
+      id: 'T1',
+      targetId: 'F002',
+      type: 'parallelism',
+      valueMm: 0.03,
+      datums: ['A', 'B', 'C'],
+      active: true,
+    };
+    const fcfHtml = htmlEditableFcfFrame(tol, model, assocs);
+    expect(fcfHtml).toContain('>A[GM]</button>');
+    expect(fcfHtml).toContain('>B[GE]</button>');
+    expect(fcfHtml).toContain('fcf-datum-gm');
+    expect(fcfHtml).toContain('>C</button>');
+
+    // Round-trip persistence + clone + legacy backwards compatibility
+    const proj: SavedProject = {
+      id: createProjectId(),
+      name: 'ISO 5459 Test',
+      sourceFileName: 'test.step',
+      createdAt: 1000,
+      updatedAt: 2000,
+      model,
+      datums: { A: 'F003', B: null, C: null },
+      datumAssociations: assocs,
+      tolerances: [tol],
+      assemblyMates: [],
+      assemblyClosing: null,
+      assemblyView: { partModes: {}, colorByPart: true, explodeFactor: 0, showMates: true },
+      functionalLimitMm: 0.1,
+      deform: {},
+    };
+    const cloned = cloneProjectRecord(proj, 'ISO 5459 Copy');
+    expect(cloned.datumAssociations).toEqual(assocs);
+
+    const restored = deserializeProjectFromJson(serializeProjectToJson(proj));
+    expect(restored.datumAssociations).toEqual(assocs);
+
+    // Legacy JSON without datumAssociations defaults safely to CE/CE/CE
+    const legacyObj = JSON.parse(serializeProjectToJson(proj));
+    delete legacyObj.project.datumAssociations;
+    const restoredLegacy = deserializeProjectFromJson(JSON.stringify(legacyObj));
+    expect(restoredLegacy.datumAssociations).toEqual({ A: 'CE', B: 'CE', C: 'CE' });
   });
 });
 

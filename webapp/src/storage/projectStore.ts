@@ -1,11 +1,13 @@
 import type { CadFeature, CadModel, FaceMeshData } from '../cad/types';
-import type {
-  AssemblyClosingSpec,
-  AssemblyMate,
-  AssemblyViewState,
-  DatumMap,
-  DeformState,
-  ToleranceSpec,
+import {
+  createDefaultDatumAssociations,
+  type AssemblyClosingSpec,
+  type AssemblyMate,
+  type AssemblyViewState,
+  type DatumAssociationMap,
+  type DatumMap,
+  type DeformState,
+  type ToleranceSpec,
 } from '../gdt/types';
 
 export interface SavedProject {
@@ -16,6 +18,7 @@ export interface SavedProject {
   updatedAt: number;
   model: CadModel;
   datums: DatumMap;
+  datumAssociations?: DatumAssociationMap;
   tolerances: ToleranceSpec[];
   assemblyMates: AssemblyMate[];
   assemblyClosing: AssemblyClosingSpec | null;
@@ -155,6 +158,10 @@ export function cloneProjectRecord(source: SavedProject, newName: string): Saved
     updatedAt: now,
     model: clonedModel,
     datums: { ...source.datums },
+    datumAssociations: {
+      ...createDefaultDatumAssociations(),
+      ...(source.datumAssociations ?? {}),
+    },
     tolerances: source.tolerances.map((t) => ({ ...t, datums: [...t.datums] })),
     assemblyMates: source.assemblyMates.map((m) => ({ ...m })),
     assemblyClosing: source.assemblyClosing ? { ...source.assemblyClosing } : null,
@@ -268,6 +275,7 @@ export function deserializeProjectFromJson(jsonText: string): SavedProject {
       })),
     },
     datums: raw.datums ?? { A: null, B: null, C: null },
+    datumAssociations: sanitizeDatumAssociations(raw.datumAssociations),
     tolerances: Array.isArray(raw.tolerances) ? raw.tolerances : [],
     assemblyMates: Array.isArray(raw.assemblyMates) ? raw.assemblyMates : [],
     assemblyClosing: raw.assemblyClosing ?? null,
@@ -280,4 +288,14 @@ export function deserializeProjectFromJson(jsonText: string): SavedProject {
     functionalLimitMm: typeof raw.functionalLimitMm === 'number' ? raw.functionalLimitMm : 0.1,
     deform: raw.deform ?? {},
   };
+}
+
+export function sanitizeDatumAssociations(raw?: Partial<DatumAssociationMap> | null): DatumAssociationMap {
+  const base = createDefaultDatumAssociations();
+  if (!raw || typeof raw !== 'object') return base;
+  for (const lbl of ['A', 'B', 'C'] as const) {
+    const v = raw[lbl];
+    if (v === 'CE' || v === 'GE' || v === 'GM') base[lbl] = v;
+  }
+  return base;
 }
