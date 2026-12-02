@@ -71,6 +71,9 @@
           <button type="button" id="tog-axes" class="btn btn-sm btn-toggle active" title="Abgeleitete Mittellinien (DIN ISO 128-24)">
             A-Linien
           </button>
+          <button type="button" id="tog-transparent" class="btn btn-sm btn-toggle" title="Bauteil transparent (Röntgen-Ansicht) darstellen – ideal zur Analyse von Mittellinien, Bohrungen &amp; inneren Toleranzzonen">
+            ◌ Transparent
+          </button>
           <button type="button" id="tog-fcf" class="btn btn-sm btn-toggle active" title="DIN-Toleranzrahmen im 3D-Viewport einblenden">
             DIN-Rahmen
           </button>
@@ -238,6 +241,11 @@
                 Kontaktpunkte
                 <input type="range" id="sl-contact-size" min="0.4" max="2.0" step="0.1" value="1.0" />
                 <span class="pb-mono" id="val-contact-size">1,0×</span>
+              </label>
+              <label class="pb-slider-group" title="Deckkraft des Bauteils im Transparent-Modus (10 % = sehr transparent, 75 % = leicht durchscheinend)">
+                Deckkraft
+                <input type="range" id="sl-part-opacity" min="0.10" max="0.75" step="0.05" value="0.26" />
+                <span class="pb-mono" id="val-part-opacity">26%</span>
               </label>
             </div>
           </div>

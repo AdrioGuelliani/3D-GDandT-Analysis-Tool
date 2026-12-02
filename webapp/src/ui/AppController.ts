@@ -128,6 +128,8 @@ export class AppController {
     showCenterlines: true,
     showFcfLabels: true,
     showProbe: false,
+    transparentPart: false,
+    partOpacity: 0.26,
     contactPointScale: 1.0,
     generalDevMm: 0.06,
   };
@@ -256,6 +258,14 @@ export class AppController {
     const gDev = this.deform.generalDevMm ?? 0.06;
     if (slGen) slGen.value = gDev.toFixed(2);
     if (valGen) valGen.textContent = gDev <= 1e-6 ? '0 µm (starr)' : formatUm(gDev);
+
+    const togTrans = document.getElementById('tog-transparent') as HTMLButtonElement | null;
+    if (togTrans) togTrans.classList.toggle('active', Boolean(this.deform.transparentPart));
+    const slOp = document.getElementById('sl-part-opacity') as HTMLInputElement | null;
+    const valOp = document.getElementById('val-part-opacity');
+    const op = this.deform.partOpacity ?? 0.26;
+    if (slOp) slOp.value = op.toFixed(2);
+    if (valOp) valOp.textContent = `${Math.round(op * 100)}%`;
   }
 
   private recommendAmpScale(diag: number): number {
@@ -404,6 +414,12 @@ export class AppController {
     if (typeof proj.deform?.generalDevMm === 'number') {
       this.deform.generalDevMm = proj.deform.generalDevMm;
     }
+    if (typeof proj.deform?.transparentPart === 'boolean') {
+      this.deform.transparentPart = proj.deform.transparentPart;
+    }
+    if (typeof proj.deform?.partOpacity === 'number') {
+      this.deform.partOpacity = proj.deform.partOpacity;
+    }
     this.deform.playing = false;
     this.syncDeformSlidersUi();
     this.syncAssemblyToolbarUi();
@@ -442,6 +458,8 @@ export class AppController {
         strength: this.deform.strength,
         contactPointScale: this.deform.contactPointScale ?? 1.0,
         generalDevMm: this.deform.generalDevMm ?? 0.06,
+        transparentPart: Boolean(this.deform.transparentPart),
+        partOpacity: this.deform.partOpacity ?? 0.26,
       },
     };
   }
@@ -860,10 +878,19 @@ export class AppController {
         }
       }
       for (const aa of tel.assocAxes) {
-        const baseKind = aa.isInternal ? 'Pferchzylinder' : 'Hüllzylinder';
+        const isCone = aa.radiusMin !== undefined;
+        const baseKind = isCone
+          ? aa.isInternal
+            ? 'Pferchkegel'
+            : 'Hüllkegel'
+          : aa.isInternal
+            ? 'Pferchzylinder'
+            : 'Hüllzylinder';
         const kind =
           aa.association === 'GM'
-            ? 'KMG-Gauß-Zylinder (Ausgleichsachse)'
+            ? isCone
+              ? 'KMG-Gauß-Kegel (Ausgleichsachse)'
+              : 'KMG-Gauß-Zylinder (Ausgleichsachse)'
             : aa.association === 'GE'
               ? `Gauß-${baseKind} (ISO 2024)`
               : `${baseKind} + ideale Bezugsachse`;
@@ -2181,6 +2208,18 @@ export class AppController {
     bindOverlayToggle('tog-fcf', 'showFcfLabels');
     bindOverlayToggle('tog-probe', 'showProbe');
 
+    const togTrans = document.getElementById('tog-transparent') as HTMLButtonElement | null;
+    togTrans?.addEventListener('click', () => {
+      this.deform.transparentPart = !this.deform.transparentPart;
+      togTrans.classList.toggle('active', Boolean(this.deform.transparentPart));
+      this.showToast(
+        this.deform.transparentPart
+          ? 'Transparent-Ansicht aktiv – Mittellinien direkt durch das Bauteil klickbar.'
+          : 'Bauteil wieder voll deckend.',
+      );
+      this.refreshAll(false);
+    });
+
     const themeBtn = this.el<HTMLButtonElement>('btn-theme');
     themeBtn.addEventListener('click', () => {
       const nextLight = document.documentElement.dataset.theme !== 'light';
@@ -2738,6 +2777,19 @@ export class AppController {
         valGen.textContent = this.deform.generalDevMm <= 1e-6 ? '0 µm (starr)' : formatUm(this.deform.generalDevMm);
       }
       this.refreshAll(true);
+    });
+
+    const slOp = document.getElementById('sl-part-opacity') as HTMLInputElement | null;
+    const valOp = document.getElementById('val-part-opacity');
+    slOp?.addEventListener('input', () => {
+      const v = Number(slOp.value);
+      this.deform.partOpacity = Number.isFinite(v) ? Math.max(0.1, Math.min(0.75, v)) : 0.26;
+      if (valOp) valOp.textContent = `${Math.round(this.deform.partOpacity * 100)}%`;
+      if (!this.deform.transparentPart) {
+        this.deform.transparentPart = true;
+        document.getElementById('tog-transparent')?.classList.add('active');
+      }
+      this.refreshAll(false);
     });
   }
 

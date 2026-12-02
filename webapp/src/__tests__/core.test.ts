@@ -92,12 +92,14 @@ describe('CAD STEP Import & B-Rep Classification', () => {
 
     expect(model.source).toBe('step-wasm');
     const cyls = model.features.filter((f) => f.type === 'cylinder');
+    const cones = model.features.filter((f) => f.type === 'cone');
     const planes = model.features.filter((f) => f.type === 'plane');
     const axes = model.features.filter((f) => f.type === 'axis' && f.derived);
 
     expect(cyls.length).toBeGreaterThanOrEqual(3);
+    expect(cones.length).toBeGreaterThanOrEqual(1);
     expect(planes.length).toBeGreaterThanOrEqual(3);
-    expect(axes.length).toBe(cyls.length);
+    expect(axes.length).toBe(cyls.length + cones.length);
   });
 
   it('parses einfacher_zylinder.step and aufnahmestift.step via pure-TypeScript STEP ASCII fallback', () => {
@@ -1334,6 +1336,151 @@ describe('ISO 5459 Datum Association Criteria ([CE], [GE], [GM])', () => {
     delete legacyObj.project.datumAssociations;
     const restoredLegacy = deserializeProjectFromJson(JSON.stringify(legacyObj));
     expect(restoredLegacy.datumAssociations).toEqual({ A: 'CE', B: 'CE', C: 'CE' });
+  });
+});
+
+describe('Cone Centerlines, Split-Cone Merging, Cone Datums & Transparency Persistence', () => {
+  const buildConeArcMesh = (
+    cx: number,
+    cy: number,
+    r0: number,
+    z0: number,
+    r1: number,
+    z1: number,
+    angStart: number,
+    angEnd: number,
+    internal = false,
+  ): FaceMeshData => {
+    const segs = 24;
+    const rings = 6;
+    const pos: number[] = [];
+    const nrm: number[] = [];
+    const idx: number[] = [];
+    const dz = z1 - z0;
+    const dr = r1 - r0;
+    const hyp = Math.hypot(dz, dr);
+    const nRad = dz / hyp;
+    const nZ = -dr / hyp;
+    const sign = internal ? -1 : 1;
+
+    for (let j = 0; j <= rings; j++) {
+      const f = j / rings;
+      const r = r0 + f * (r1 - r0);
+      const z = z0 + f * (z1 - z0);
+      for (let i = 0; i <= segs; i++) {
+        const th = angStart + (i / segs) * (angEnd - angStart);
+        const ct = Math.cos(th);
+        const st = Math.sin(th);
+        pos.push(cx + r * ct, cy + r * st, z);
+        nrm.push(sign * nRad * ct, sign * nRad * st, sign * nZ);
+      }
+    }
+    const stride = segs + 1;
+    for (let j = 0; j < rings; j++) {
+      for (let i = 0; i < segs; i++) {
+        const a = j * stride + i;
+        const b = a + 1;
+        const c = a + stride;
+        const d = c + 1;
+        idx.push(a, b, d, a, d, c);
+      }
+    }
+    return {
+      positions: new Float32Array(pos),
+      normals: new Float32Array(nrm),
+      indices: new Uint32Array(idx),
+    };
+  };
+
+  it('Generates derived centerline A005 for cone F005 on Aufnahmestift while preserving cylinder axis IDs A001..A004', () => {
+    const stift = createAufnahmestiftModel();
+    const cone = stift.features.find((f) => f.id === 'F005')!;
+    expect(cone.type).toBe('cone');
+
+    const coneAxis = stift.features.find((f) => f.derived && f.type === 'axis' && f.parentId === 'F005');
+    expect(coneAxis).toBeDefined();
+    expect(coneAxis!.id).toBe('A005');
+    expect(coneAxis!.halfAngleDeg).toBeCloseTo(45, 1);
+
+    // Existing cylinder axes remain untouched
+    expect(stift.features.find((f) => f.id === 'A002')?.parentId).toBe('F004');
+    expect(stift.features.find((f) => f.id === 'A003')?.parentId).toBe('F006');
+  });
+
+  it('Recovers exact geometric cone axis center on 180° split half-cones and merges them into one cone with one centerline', () => {
+    // Two 180° split half-cones centered at (12, -7) with R0=16 (Z=0) tapering to R1=8 (Z=24)
+    const half1 = classifyBrepFace('F001', 'Kegelteil', buildConeArcMesh(12, -7, 16, 0, 8, 24, 0, Math.PI, false));
+    const half2 = classifyBrepFace('F002', 'Kegelteil', buildConeArcMesh(12, -7, 16, 0, 8, 24, Math.PI, Math.PI * 2, false));
+
+    expect(half1.type).toBe('cone');
+    expect(half2.type).toBe('cone');
+    // Meridian-plane solver recovers exact center (12, -7) even on a 180° half-cone (zero centroid bias!)
+    expect(half1.origin[0]).toBeCloseTo(12, 2);
+    expect(half1.origin[1]).toBeCloseTo(-7, 2);
+    expect(half2.origin[0]).toBeCloseTo(12, 2);
+    expect(half2.origin[1]).toBeCloseTo(-7, 2);
+
+    const unified = mergeSplitCylindersAndFilterFillets([half1, half2]);
+    const cones = unified.filter((f) => f.type === 'cone');
+    expect(cones.length).toBe(1);
+    const axes = buildDerivedAxes(unified);
+    expect(axes.length).toBe(1);
+    expect(axes[0].id).toBe('A001');
+    expect(axes[0].parentId).toBe(cones[0].id);
+    expect(axes[0].origin[0]).toBeCloseTo(12, 2);
+    expect(axes[0].origin[1]).toBeCloseTo(-7, 2);
+
+    // Internal tapered bore detection
+    const innerCone = classifyBrepFace('F003', 'Kegelteil', buildConeArcMesh(0, 0, 12, 0, 6, 18, 0, Math.PI * 2, true));
+    expect(innerCone.type).toBe('cone');
+    expect(innerCone.isInternal).toBe(true);
+  });
+
+  it('Computes ISO 5459 [CE]/[GE]/[GM] associated cone datum with tapered end radii and persists transparentPart', () => {
+    const stift = createAufnahmestiftModel();
+    const datums: DatumMap = { A: 'F001', B: 'A005', C: null };
+    const tols: ToleranceSpec[] = [
+      { id: 'T1', targetId: 'A005', type: 'straightness', valueMm: 0.02, datums: [], active: true },
+    ];
+    const state: DeformState = {
+      ...DEFAULT_DEFORM,
+      transparentPart: true,
+      partOpacity: 0.25,
+    };
+
+    const ctxCE = computeAllAssociatedDatums(stift, datums, tols, state, 85, { A: 'CE', B: 'CE' });
+    const ctxGM = computeAllAssociatedDatums(stift, datums, tols, state, 85, { A: 'CE', B: 'GM' });
+
+    const coneB_CE = ctxCE.axesByLabel.B;
+    const coneB_GM = ctxGM.axesByLabel.B;
+    expect(coneB_CE).toBeDefined();
+    expect(coneB_GM).toBeDefined();
+    // Cone datum has tapered distinct radii at axialMin (R=10) vs axialMax (R=7)
+    expect(coneB_CE!.radiusMin).toBeDefined();
+    expect(coneB_CE!.radiusMax).toBeDefined();
+    expect(Math.abs(coneB_CE!.radiusMin! - coneB_CE!.radiusMax!)).toBeGreaterThan(2.0);
+    // Exterior [CE] radius exceeds unconstrained [GM] mean radius on external cone
+    expect(coneB_GM!.radius).toBeLessThan(coneB_CE!.radius);
+
+    // Persistence round-trip for transparentPart & partOpacity
+    const proj: SavedProject = {
+      id: createProjectId(),
+      name: 'Kegel Transparent Test',
+      sourceFileName: 'aufnahmestift.step',
+      createdAt: 1000,
+      updatedAt: 2000,
+      model: stift,
+      datums,
+      tolerances: tols,
+      assemblyMates: [],
+      assemblyClosing: null,
+      assemblyView: { partModes: {}, colorByPart: true, explodeFactor: 0, showMates: true },
+      functionalLimitMm: 0.1,
+      deform: { transparentPart: true, partOpacity: 0.25 },
+    };
+    const restored = deserializeProjectFromJson(serializeProjectToJson(proj));
+    expect(restored.deform.transparentPart).toBe(true);
+    expect(restored.deform.partOpacity).toBeCloseTo(0.25, 4);
   });
 });
 

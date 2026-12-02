@@ -181,7 +181,7 @@ export function getFeatureLimits(
     const oriMm = hasOriTol ? Math.min(oriExplicit, locExplicit) : locExplicit;
     const formMm = formExplicit > 0 ? Math.min(formExplicit, oriMm * 0.92) : oriMm * 0.35;
     const axisMm =
-      feat.type === 'cylinder' || feat.type === 'axis'
+      feat.type === 'cylinder' || feat.type === 'cone' || feat.type === 'axis'
         ? straightnessExplicit > 0
           ? Math.min(straightnessExplicit, locExplicit)
           : locExplicit
@@ -207,7 +207,7 @@ export function getFeatureLimits(
   if (hasOriTol) {
     const formMm = formExplicit > 0 ? Math.min(formExplicit, oriExplicit * 0.92) : oriExplicit * 0.42;
     const axisMm =
-      feat.type === 'cylinder' || feat.type === 'axis'
+      feat.type === 'cylinder' || feat.type === 'cone' || feat.type === 'axis'
         ? straightnessExplicit > 0
           ? Math.min(straightnessExplicit, oriExplicit)
           : oriExplicit
@@ -232,7 +232,7 @@ export function getFeatureLimits(
   // 4. Form-only tolerance (Flatness / Cylindricity / Straightness) — ISO 8015 Independence Principle!
   const formMm = formExplicit > 0 ? formExplicit : straightnessExplicit * 0.65;
   const axisMm =
-    feat.type === 'cylinder' || feat.type === 'axis'
+    feat.type === 'cylinder' || feat.type === 'cone' || feat.type === 'axis'
       ? straightnessExplicit > 0
         ? straightnessExplicit
         : formExplicit * 0.55
@@ -2248,12 +2248,13 @@ export function computeAssociatedAxisDatum(
     feat.type === 'axis' && feat.parentId
       ? model.features.find((f) => f.id === feat.parentId) ?? feat
       : feat;
-  if (cyl.type !== 'cylinder') return null;
+  if (cyl.type !== 'cylinder' && cyl.type !== 'cone') return null;
 
+  const isCone = cyl.type === 'cone';
   const axMin = cyl.axialMin;
   const axMax = cyl.axialMax;
   const midS = 0.5 * (axMin + axMax);
-  const cylLen = Math.max(1, axMax - axMin);
+  const cylLen = Math.max(1e-3, axMax - axMin);
   const prof = prepareAxisProfile(cyl, model, tolerances, state, visualScale, assocCtx, datums);
 
   // Baseline OLS centerline fit through deformed centerline samples
@@ -2304,7 +2305,44 @@ export function computeAssociatedAxisDatum(
   const nVerts = pos.length / 3;
   const nomR = cyl.radius ?? 10;
 
-  // Express deformed cylinder vertices in local (x, y, dz) frame around (cyl.origin, aRef)
+  // For cones, determine exact nominal linear taper r_nom(dz) = rMidNom + slopeR * dz from nominal mesh
+  let rMidNom = nomR;
+  let slopeR = 0;
+  if (isCone && cyl.mesh) {
+    const src = cyl.mesh.positions;
+    const ax0 = vUnit(cyl.axis);
+    let sSum = 0;
+    let rSum = 0;
+    const ns = src.length / 3;
+    const zs = new Float64Array(ns);
+    const rs = new Float64Array(ns);
+    for (let i = 0; i < ns; i++) {
+      const p: Vec3 = [src[i * 3], src[i * 3 + 1], src[i * 3 + 2]];
+      const rel = vSub(p, cyl.origin);
+      const s = vDot(rel, ax0) - midS;
+      const perp = vSub(rel, vScale(ax0, s + midS));
+      const r = Math.hypot(perp[0], perp[1], perp[2]);
+      zs[i] = s;
+      rs[i] = r;
+      sSum += s;
+      rSum += r;
+    }
+    if (ns > 2) {
+      const sBar = sSum / ns;
+      const rBar = rSum / ns;
+      let ss = 0;
+      let sr = 0;
+      for (let i = 0; i < ns; i++) {
+        const ds = zs[i] - sBar;
+        ss += ds * ds;
+        sr += ds * (rs[i] - rBar);
+      }
+      slopeR = ss > 1e-8 ? sr / ss : 0;
+      rMidNom = rBar - slopeR * sBar;
+    }
+  }
+
+  // Express deformed cylinder/cone vertices in local (x, y, dz) frame around (cyl.origin, aRef)
   const aRef = fixedAxisDir ? vUnit(alignSign(fixedAxisDir, cyl.axis)) : vUnit(cyl.axis);
   const [e1, e2] = orthoBasis(aRef);
   const relMid = vSub(meanP, cyl.origin);
@@ -2315,13 +2353,13 @@ export function computeAssociatedAxisDatum(
   const sx0 = fixedAxisDir ? 0 : vDot(initAxis, e1) / aDot;
   const sy0 = fixedAxisDir ? 0 : vDot(initAxis, e2) / aDot;
 
-  // Subsample stride only during optimization if cylinder has very dense STEP triangulation
+  // Subsample stride only during optimization if face has very dense STEP triangulation
   const stride = nVerts > 360 ? Math.floor(nVerts / 320) : 1;
   const optX: number[] = [];
   const optY: number[] = [];
   const optDz: number[] = [];
-  let rMin0 = Infinity;
-  let rMax0 = 0;
+  let dMin0 = Infinity;
+  let dMax0 = -Infinity;
   for (let i = 0; i < nVerts; i += stride) {
     const p: Vec3 = [pos[i * 3], pos[i * 3 + 1], pos[i * 3 + 2]];
     const rel = vSub(p, cyl.origin);
@@ -2332,15 +2370,16 @@ export function computeAssociatedAxisDatum(
     optY.push(vy);
     optDz.push(dz);
     const r0 = Math.hypot(vx - (cx0 + sx0 * dz), vy - (cy0 + sy0 * dz));
-    if (r0 < rMin0) rMin0 = r0;
-    if (r0 > rMax0) rMax0 = r0;
+    const delta0 = isCone ? r0 - (rMidNom + slopeR * dz) : r0;
+    if (delta0 < dMin0) dMin0 = delta0;
+    if (delta0 > dMax0) dMax0 = delta0;
   }
 
   let bestCx = cx0;
   let bestCy = cy0;
   let bestSx = sx0;
   let bestSy = sy0;
-  const devSpan = Math.max(0, rMax0 - rMin0);
+  const devSpan = Math.max(0, dMax0 - dMin0);
 
   if (optX.length >= 6 && devSpan > 1e-6) {
     const nOpt = optX.length;
@@ -2349,35 +2388,37 @@ export function computeAssociatedAxisDatum(
       const cy = params[1];
       const sx = fixedAxisDir ? 0 : params[2];
       const sy = fixedAxisDir ? 0 : params[3];
-      let rMin = Infinity;
-      let rMax = 0;
-      let rSum = 0;
-      let rSqSum = 0;
+      let dMin = Infinity;
+      let dMax = -Infinity;
+      let dSum = 0;
+      let dSqSum = 0;
       for (let i = 0; i < nOpt; i++) {
-        const dx = optX[i] - (cx + sx * optDz[i]);
-        const dy = optY[i] - (cy + sy * optDz[i]);
+        const dz = optDz[i];
+        const dx = optX[i] - (cx + sx * dz);
+        const dy = optY[i] - (cy + sy * dz);
         const r = Math.hypot(dx, dy);
-        if (r < rMin) rMin = r;
-        if (r > rMax) rMax = r;
-        rSum += r;
-        rSqSum += r * r;
+        const delta = isCone ? r - (rMidNom + slopeR * dz) : r;
+        if (delta < dMin) dMin = delta;
+        if (delta > dMax) dMax = delta;
+        dSum += delta;
+        dSqSum += delta * delta;
       }
       if (association === 'CE') {
-        return cyl.isInternal ? -rMin : rMax;
+        return cyl.isInternal ? -dMin : dMax;
       }
-      const rMean = rSum / nOpt;
-      const variance = Math.max(0, rSqSum / nOpt - rMean * rMean);
+      const dMean = dSum / nOpt;
+      const variance = Math.max(0, dSqSum / nOpt - dMean * dMean);
       if (association === 'GM') {
         return variance;
       }
-      // [GE]: mean squared radial gap to bounding cylinder = variance + (bound - rMean)^2
-      const bound = cyl.isInternal ? rMin : rMax;
-      const shift = bound - rMean;
+      // [GE]: mean squared radial gap to bounding surface = variance + (bound - dMean)^2
+      const bound = cyl.isInternal ? dMin : dMax;
+      const shift = bound - dMean;
       return variance + shift * shift;
     };
 
     const stepPos = Math.max(1e-4, devSpan * 0.45);
-    const stepSlope = Math.max(1e-5, (devSpan / cylLen) * 0.6);
+    const stepSlope = Math.max(1e-5, (devSpan / Math.max(1, cylLen)) * 0.6);
     const solved = fixedAxisDir
       ? nelderMeadMinimize([cx0, cy0], [stepPos, stepPos], evalCyl, 40)
       : nelderMeadMinimize([cx0, cy0, sx0, sy0], [stepPos, stepPos, stepSlope, stepSlope], evalCyl, 55);
@@ -2396,35 +2437,45 @@ export function computeAssociatedAxisDatum(
     cyl.origin,
     vAdd(vScale(aRef, zRef), vAdd(vScale(e1, bestCx), vScale(e2, bestCy))),
   );
-  // Reference origin at s = 0 so `origin + axis * axialMin/Max` land exactly on the two cylinder end faces
+  // Reference origin at s = 0 so `origin + axis * axialMin/Max` land exactly on the two end faces
   const assocOrigin = vSub(axisMidPt, vScale(assocAxis, midS));
 
-  // Evaluate final exact radius & max deviation across ALL vertices
-  let extR = cyl.isInternal ? Infinity : 0;
-  let sumR = 0;
-  const radii = new Float64Array(nVerts);
+  // Evaluate final exact radius (or cone radial offset) & max deviation across ALL vertices
+  let extDelta = cyl.isInternal ? Infinity : -Infinity;
+  let sumDelta = 0;
+  const deltas = new Float64Array(nVerts);
   for (let i = 0; i < nVerts; i++) {
     const p: Vec3 = [pos[i * 3], pos[i * 3 + 1], pos[i * 3 + 2]];
     const rel = vSub(p, axisMidPt);
     const along = vDot(rel, assocAxis);
     const perp = vSub(rel, vScale(assocAxis, along));
     const r = Math.hypot(perp[0], perp[1], perp[2]);
-    radii[i] = r;
-    sumR += r;
+    const delta = isCone ? r - (rMidNom + slopeR * along) : r;
+    deltas[i] = delta;
+    sumDelta += delta;
     if (cyl.isInternal) {
-      if (r < extR) extR = r;
+      if (delta < extDelta) extDelta = delta;
     } else {
-      if (r > extR) extR = r;
+      if (delta > extDelta) extDelta = delta;
     }
   }
 
-  const meanR = nVerts > 0 ? sumR / nVerts : nomR;
-  let finalR = association === 'GM' ? meanR : extR;
+  const meanDelta = nVerts > 0 ? sumDelta / nVerts : isCone ? 0 : nomR;
+  const refDelta = association === 'GM' ? meanDelta : Number.isFinite(extDelta) ? extDelta : meanDelta;
+
+  let finalR = isCone ? Math.max(0.2, rMidNom + refDelta) : refDelta;
   if (!Number.isFinite(finalR) || finalR <= 0) finalR = nomR;
+
+  let radiusMin: number | undefined;
+  let radiusMax: number | undefined;
+  if (isCone) {
+    radiusMin = Math.max(0.2, rMidNom + slopeR * (axMin - midS) + refDelta);
+    radiusMax = Math.max(0.2, rMidNom + slopeR * (axMax - midS) + refDelta);
+  }
 
   let maxDevVisual = 0;
   for (let i = 0; i < nVerts; i++) {
-    const dev = Math.abs(radii[i] - finalR);
+    const dev = Math.abs(deltas[i] - refDelta);
     if (dev > maxDevVisual) maxDevVisual = dev;
   }
 
@@ -2439,6 +2490,8 @@ export function computeAssociatedAxisDatum(
     origin: assocOrigin,
     axis: assocAxis,
     radius: finalR,
+    radiusMin,
+    radiusMax,
     axialMin: axMin,
     axialMax: axMax,
     isInternal: cyl.isInternal,
@@ -2521,7 +2574,7 @@ export function computeAllAssociatedDatums(
         ctx.planes.push(ap);
         ctx.planesByLabel[lbl] = ap;
       }
-    } else if (feat.type === 'cylinder' || feat.type === 'axis') {
+    } else if (feat.type === 'cylinder' || feat.type === 'cone' || feat.type === 'axis') {
       const cyl =
         feat.type === 'axis' && feat.parentId
           ? model.features.find((f) => f.id === feat.parentId) ?? feat
@@ -2530,7 +2583,7 @@ export function computeAllAssociatedDatums(
       const primPlane = lbl !== 'A' ? ctx.planesByLabel.A : undefined;
       if (primPlane) {
         const featA = model.features.find((f) => f.id === primPlane.featId);
-        // ISO 5459: secondary/tertiary cylinder datum nominally perpendicular to primary plane A
+        // ISO 5459: secondary/tertiary cylinder or cone datum nominally perpendicular to primary plane A
         // has its associated axis strictly perpendicular to A's associated plane normal!
         if (featA && Math.abs(vDot(vUnit(cyl.axis), vUnit(featA.axis))) > 0.85) {
           fixedAxisDir = primPlane.normal;

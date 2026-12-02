@@ -106,7 +106,7 @@ export function getToleranceCompatibility(
     if (t === 'plane') {
       const ok = hasOtherSelectable(model, feat, (o) => {
         if (o.type === 'plane') return Math.abs(vDot(feat.axis, o.axis)) > 0.985;
-        if (o.type === 'cylinder' || o.type === 'axis') return Math.abs(vDot(feat.axis, o.axis)) < 0.08;
+        if (o.type === 'cylinder' || o.type === 'axis' || o.type === 'cone') return Math.abs(vDot(feat.axis, o.axis)) < 0.08;
         return false;
       });
       return ok
@@ -115,7 +115,7 @@ export function getToleranceCompatibility(
     }
     if (t === 'cylinder' || t === 'axis') {
       const ok = hasOtherSelectable(model, feat, (o) => {
-        if (o.type === 'cylinder' || o.type === 'axis') return Math.abs(vDot(feat.axis, o.axis)) > 0.985;
+        if (o.type === 'cylinder' || o.type === 'axis' || o.type === 'cone') return Math.abs(vDot(feat.axis, o.axis)) > 0.985;
         if (o.type === 'plane') return Math.abs(vDot(feat.axis, o.axis)) < 0.08;
         return false;
       });
@@ -134,7 +134,7 @@ export function getToleranceCompatibility(
     if (t === 'plane') {
       const ok = hasOtherSelectable(model, feat, (o) => {
         if (o.type === 'plane') return Math.abs(vDot(feat.axis, o.axis)) < 0.08;
-        if (o.type === 'cylinder' || o.type === 'axis') return Math.abs(vDot(feat.axis, o.axis)) > 0.985;
+        if (o.type === 'cylinder' || o.type === 'axis' || o.type === 'cone') return Math.abs(vDot(feat.axis, o.axis)) > 0.985;
         return false;
       });
       return ok
@@ -144,7 +144,7 @@ export function getToleranceCompatibility(
     if (t === 'cylinder' || t === 'axis') {
       const ok = hasOtherSelectable(model, feat, (o) => {
         if (o.type === 'plane') return Math.abs(vDot(feat.axis, o.axis)) > 0.985;
-        if (o.type === 'cylinder' || o.type === 'axis') return Math.abs(vDot(feat.axis, o.axis)) < 0.08;
+        if (o.type === 'cylinder' || o.type === 'axis' || o.type === 'cone') return Math.abs(vDot(feat.axis, o.axis)) < 0.08;
         return false;
       });
       return ok
@@ -187,7 +187,7 @@ export function getToleranceCompatibility(
     if (t === 'cylinder' || t === 'axis' || t === 'cone') {
       const ok = hasOtherSelectable(model, feat, (o) => areFeaturesCoaxial(feat, o));
       return ok
-        ? { allowed: true, reason: 'Koaxialität (⌀t) zu einer zweiten koaxialen Zylinder-/Bohrungsachse.', isForm: false }
+        ? { allowed: true, reason: 'Koaxialität (⌀t) zu einer zweiten koaxialen Zylinder-/Kegelachse.', isForm: false }
         : {
             allowed: false,
             reason: 'Kein zweites koaxiales Zylinderelement im Modell (Koaxialität braucht Bezugsachse + Zielachse).',
@@ -202,11 +202,11 @@ export function getToleranceCompatibility(
       return { allowed: true, reason: 'Position (S⌀t) des Kugelmittelpunkts.', isForm: false };
     }
     if (t === 'cylinder' || t === 'axis') {
-      // Position needs either another distinct axis/cylinder OR at least two non-parallel planes
+      // Position needs either another distinct axis/cylinder/cone OR at least two non-parallel planes
       const hasSecondAxis = hasOtherSelectable(
         model,
         feat,
-        (o) => o.type === 'cylinder' || o.type === 'axis',
+        (o) => o.type === 'cylinder' || o.type === 'axis' || o.type === 'cone',
       );
       const orthoPlanes = model.features.filter(
         (o) => o.selectable && o.type === 'plane' && Math.abs(vDot(feat.axis, o.axis)) < 0.15,
@@ -604,8 +604,9 @@ export function getDatumFormIssues(
           message: `Bezug ${lbl} (${feat.id}) hat keine Ebenheitstoleranz – die Kippung der Bezugs-Ersatzebene ist nicht begrenzt.`,
         });
       }
-    } else if (feat.type === 'cylinder' || feat.type === 'axis') {
+    } else if (feat.type === 'cylinder' || feat.type === 'cone' || feat.type === 'axis') {
       const parentId = feat.type === 'axis' ? feat.parentId : feat.id;
+      const parentFeat = parentId ? model.features.find((f) => f.id === parentId) : null;
       const axisFeat = model.features.find((f) => f.type === 'axis' && f.parentId === parentId);
       const hasForm = tolerances.some(
         (t) =>
@@ -614,7 +615,8 @@ export function getDatumFormIssues(
           (t.type === 'cylindricity' || t.type === 'straightness'),
       );
       if (!hasForm) {
-        const reqType: ToleranceType = feat.type === 'axis' ? 'straightness' : 'cylindricity';
+        const isConeLike = feat.type === 'cone' || parentFeat?.type === 'cone';
+        const reqType: ToleranceType = feat.type === 'axis' || isConeLike ? 'straightness' : 'cylindricity';
         issues.push({
           label: lbl,
           featId: feat.id,
