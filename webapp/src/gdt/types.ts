@@ -16,6 +16,17 @@ export type DatumLabel = 'A' | 'B' | 'C';
 
 export type DatumMap = Record<DatumLabel, string | null>;
 
+/** DIN EN ISO 5459 association criterion for a datum feature. */
+export type DatumAssociationType = 'CE' | 'GE' | 'GM';
+
+export type DatumAssociationMap = Record<DatumLabel, DatumAssociationType>;
+
+export const DEFAULT_DATUM_ASSOCIATION: DatumAssociationType = 'CE';
+
+export function createDefaultDatumAssociations(): DatumAssociationMap {
+  return { A: DEFAULT_DATUM_ASSOCIATION, B: DEFAULT_DATUM_ASSOCIATION, C: DEFAULT_DATUM_ASSOCIATION };
+}
+
 export interface ToleranceSpec {
   id: string;
   targetId: string;
@@ -113,6 +124,7 @@ export interface DeformState {
 export interface AssociatedPlaneDatum {
   label: DatumLabel;
   featId: string;
+  association: DatumAssociationType;
   origin: Vec3;
   normal: Vec3;
   e1: Vec3;
@@ -120,12 +132,15 @@ export interface AssociatedPlaneDatum {
   radius: number;
   contactPoints: Vec3[];
   maxGapMm: number;
+  /** Maximum protrusion above the plane (0 for exterior criteria CE/GE; > 0 for unconstrained GM). */
+  maxPenetrationMm: number;
   tiltDeg: number;
 }
 
 export interface AssociatedAxisDatum {
   label: DatumLabel;
   featId: string;
+  association: DatumAssociationType;
   origin: Vec3;
   axis: Vec3;
   radius: number;
@@ -143,6 +158,7 @@ export interface AssocDrfContext {
   planesByLabel: Partial<Record<DatumLabel, AssociatedPlaneDatum>>;
   axesByLabel: Partial<Record<DatumLabel, AssociatedAxisDatum>>;
   datums: DatumMap;
+  datumAssociations?: Partial<DatumAssociationMap>;
 }
 
 /** Rigid 3D orientation & anchor frame of a tolerance zone coupled to its live associated DRF (or floating form frame). */
