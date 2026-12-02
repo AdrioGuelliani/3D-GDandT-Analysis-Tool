@@ -14,7 +14,7 @@ import {
 } from '../cad/sampleModels';
 import { loadStepBuffer, parseStepAsciiFallback } from '../cad/stepLoader';
 import type { CadFeature, CadModel, FaceMeshData } from '../cad/types';
-import { vAdd, vDot, vNorm, vScale, vSub } from '../cad/vec3';
+import { orthoBasis, vAdd, vDot, vNorm, vScale, vSub, vUnit } from '../cad/vec3';
 import {
   computePartExplodeOffsets,
   detectAssemblyMates,
@@ -35,6 +35,8 @@ import {
   computeAllAssociatedDatums,
   computeAssociatedAxisDatum,
   computeAssociatedPlaneDatum,
+  computeConeTaper,
+  computeConeZoneShells,
   deformFaceMesh,
   evaluateDeformedAxisPoint,
   resolveToleranceZoneFrame,
@@ -856,8 +858,8 @@ describe('Coupled ISO 1101 / ISO 5459 Kinematics & 5 Reference Scenarios', () =>
       if (d > maxDistFromZoneMid) maxDistFromZoneMid = d;
     }
     expect(maxDistFromZoneMid).toBeLessThan(halfZoneVis);
-    expect(defTop.utilizationRatio).toBeGreaterThan(0.1);
-    expect(defTop.utilizationRatio).toBeLessThan(0.96);
+    expect(defTop.utilizationRatio).toBeGreaterThan(0.95);
+    expect(defTop.utilizationRatio).toBeLessThan(1.0);
 
     // Second: Add ⏥ 0.010 on Datum A -> Prüfplatte A stabilizes dramatically, and ⫽ A stays parallel to stabilized A!
     const tolsWithFlatA: ToleranceSpec[] = [
@@ -1483,6 +1485,358 @@ describe('Cone Centerlines, Split-Cone Merging, Cone Datums & Transparency Persi
     expect(restored.deform.partOpacity).toBeCloseTo(0.25, 4);
   });
 });
+
+describe('Full Tolerance Zone Utilization (~100%) & Exact Cone Zone Containment', () => {
+  const buildFullConeFeature = (
+    id: string,
+    origin: [number, number, number],
+    axisRaw: [number, number, number],
+    rBot: number,
+    rTop: number,
+    sMin: number,
+    sMax: number,
+    rings = 10,
+    segs = 36,
+    isInternal = false,
+  ): CadFeature => {
+    const axis = vUnit(axisRaw);
+    const [e1, e2] = orthoBasis(axis);
+    const len = sMax - sMin;
+    const pos: number[] = [];
+    const nrm: number[] = [];
+    const idx: number[] = [];
+    const slopeR = (rTop - rBot) / len;
+    const cosA = 1 / Math.hypot(1, slopeR);
+    const sinSign = -slopeR * cosA;
+    const sgn = isInternal ? -1 : 1;
+
+    for (let j = 0; j <= rings; j++) {
+      const f = j / rings;
+      const s = sMin + f * len;
+      const r = rBot + f * (rTop - rBot);
+      const axPt = vAdd(origin, vScale(axis, s));
+      for (let i = 0; i < segs; i++) {
+        const th = (i / segs) * Math.PI * 2;
+        const ct = Math.cos(th);
+        const st = Math.sin(th);
+        const radDir = vAdd(vScale(e1, ct), vScale(e2, st));
+        const p = vAdd(axPt, vScale(radDir, r));
+        const n = vUnit(vScale(vAdd(vScale(radDir, cosA), vScale(axis, sinSign)), sgn));
+        pos.push(p[0], p[1], p[2]);
+        nrm.push(n[0], n[1], n[2]);
+      }
+    }
+    for (let j = 0; j < rings; j++) {
+      for (let i = 0; i < segs; i++) {
+        const iNext = (i + 1) % segs;
+        const a = j * segs + i;
+        const b = j * segs + iNext;
+        const c = (j + 1) * segs + i;
+        const d = (j + 1) * segs + iNext;
+        idx.push(a, b, d, a, d, c);
+      }
+    }
+    const maxR = Math.max(rBot, rTop);
+    const halfAngleDeg = (Math.atan(Math.abs(slopeR)) * 180) / Math.PI;
+    return {
+      id,
+      name: `${id} – Kegel`,
+      partName: 'Kegelteil',
+      type: 'cone',
+      derived: false,
+      parentId: null,
+      selectable: true,
+      origin,
+      axis,
+      radius: maxR,
+      length: len,
+      halfAngleDeg,
+      isInternal,
+      area: Math.PI * (rBot + rTop) * Math.hypot(rBot - rTop, len),
+      bbox: [origin[0] - maxR, origin[1] - maxR, origin[2] - len, origin[0] + maxR, origin[1] + maxR, origin[2] + len],
+      axialMin: sMin,
+      axialMax: sMax,
+      mesh: {
+        positions: new Float32Array(pos),
+        normals: new Float32Array(nrm),
+        indices: new Uint32Array(idx),
+      },
+    };
+  };
+
+  /** Verify EVERY vertex of a deformed cone stays strictly inside its coaxial conical tolerance shells AND utilizes both bounds. */
+  const assertConeStrictlyInZone = (
+    cone: CadFeature,
+    model: CadModel,
+    tols: ToleranceSpec[],
+    tolMm: number,
+    tolType: ToleranceSpec['type'],
+    tolDatums: ToleranceSpec['datums'],
+    state: DeformState,
+    visScale: number,
+    datums?: DatumMap,
+    assoc?: ReturnType<typeof computeAllAssociatedDatums> | null,
+    requireInnerTouch = true,
+  ) => {
+    const def = deformFaceMesh(cone, model, tols, state, visScale, assoc, datums);
+    const zf = resolveToleranceZoneFrame(
+      tolType,
+      tolDatums,
+      cone,
+      model,
+      assoc,
+      { origin: def.floatingOrigin, axis: def.floatingAxis },
+    );
+    const shells = computeConeZoneShells(cone, 0.5 * tolMm, visScale);
+    const { taper } = shells;
+    let minSignedPerp = Infinity;
+    let maxSignedPerp = -Infinity;
+    const pos = def.positions;
+
+    for (let i = 0; i < pos.length; i += 3) {
+      const p: [number, number, number] = [pos[i], pos[i + 1], pos[i + 2]];
+      const rel = vSub(p, zf.origin);
+      const ds = vDot(rel, zf.axis);
+      const perpVec = vSub(rel, vScale(zf.axis, ds));
+      const rActual = vNorm(perpVec);
+      const rNomAtDs = taper.rMid + taper.slopeR * ds;
+      const signedPerpVis = (rActual - rNomAtDs) * taper.cosA;
+      if (signedPerpVis < minSignedPerp) minSignedPerp = signedPerpVis;
+      if (signedPerpVis > maxSignedPerp) maxSignedPerp = signedPerpVis;
+      // Strictly inside outer and inner conical shells!
+      expect(Math.abs(signedPerpVis)).toBeLessThan(shells.halfPerpVisual + 1e-4);
+    }
+
+    // Must touch the outer shell (~99.5% of halfPerpVisual) at strength=1.0
+    expect(maxSignedPerp).toBeGreaterThan(shells.halfPerpVisual * 0.96);
+    if (requireInnerTouch) {
+      // Must also touch the inner shell (~-99.5% of halfPerpVisual) when not apex-clipped
+      expect(minSignedPerp).toBeLessThan(-shells.halfPerpVisual * 0.96);
+    }
+    expect(def.utilizationRatio).toBeGreaterThan(0.96);
+    expect(def.utilizationRatio).toBeLessThan(1.0);
+  };
+
+  it('Achieves ~99.5% full tolerance zone utilization (touching both bounds) across planes, cylinders, axes, cones, and spheres', () => {
+    const VIS = 85;
+    const FULL: DeformState = {
+      ...DEFAULT_DEFORM,
+      strength: 1.0,
+      wave: 0.9,
+      tilt: 0.75,
+      axisBend: 0.8,
+      ampScale: VIS,
+    };
+
+    // 1. Plane: Flatness + Parallelism + combined (Parallelism 0.040 + tighter Flatness 0.010)
+    const cylModel = createSimpleCylinderModel();
+    const fBot = cylModel.features.find((f) => f.id === 'F003')!;
+    const fTop = cylModel.features.find((f) => f.id === 'F002')!;
+    const fCyl = cylModel.features.find((f) => f.id === 'F001')!;
+    const aCyl = cylModel.features.find((f) => f.id === 'A001')!;
+    const dm: DatumMap = { A: 'F003', B: null, C: null };
+
+    const flatTols: ToleranceSpec[] = [
+      { id: 'T1', targetId: 'F003', type: 'flatness', valueMm: 0.015, datums: [], active: true },
+      { id: 'T2', targetId: 'F002', type: 'parallelism', valueMm: 0.03, datums: ['A'], active: true },
+      { id: 'T3', targetId: 'A001', type: 'perpendicularity', valueMm: 0.025, datums: ['A'], active: true },
+    ];
+    const assoc = computeAllAssociatedDatums(cylModel, dm, flatTols, FULL, VIS);
+    const defBot = deformFaceMesh(fBot, cylModel, flatTols, FULL, VIS, assoc, dm);
+    expect(defBot.utilizationRatio).toBeGreaterThan(0.98);
+    expect(defBot.utilizationRatio).toBeLessThan(1.0);
+    expect(defBot.maxFormSpanMm).toBeGreaterThan(0.015 * 0.98);
+    expect(defBot.maxFormSpanMm).toBeLessThan(0.015);
+
+    const defTop = deformFaceMesh(fTop, cylModel, flatTols, FULL, VIS, assoc, dm);
+    expect(defTop.utilizationRatio).toBeGreaterThan(0.98);
+    expect(defTop.utilizationRatio).toBeLessThan(1.0);
+    expect(defTop.maxFormSpanMm).toBeGreaterThan(0.03 * 0.98); // touches BOTH upper & lower planes!
+
+    // Combined Parallelism 0.040 + tighter Flatness 0.010 still fills 99.6% of 0.040 zone!
+    const refinedTols: ToleranceSpec[] = [
+      { id: 'T1', targetId: 'F003', type: 'flatness', valueMm: 0.015, datums: [], active: true },
+      { id: 'T2', targetId: 'F002', type: 'parallelism', valueMm: 0.04, datums: ['A'], active: true },
+      { id: 'T3', targetId: 'F002', type: 'flatness', valueMm: 0.01, datums: [], active: true },
+    ];
+    const defRefined = deformFaceMesh(fTop, cylModel, refinedTols, FULL, VIS, assoc, dm);
+    expect(defRefined.utilizationRatio).toBeGreaterThan(0.98);
+    expect(defRefined.utilizationRatio).toBeLessThan(1.0);
+
+    // 2. Axis: Perpendicularity ⌀0.025 A touches ~99.5% of cylinder radius wall
+    let maxAxisRatio = 0;
+    for (let k = 0; k <= 32; k++) {
+      const s = aCyl.axialMin + (k / 32) * (aCyl.axialMax - aCyl.axialMin);
+      const r = evaluateDeformedAxisPoint(aCyl, s, cylModel, flatTols, FULL, VIS, assoc, dm);
+      const ratio = r.radialOffsetMm / r.zoneRadiusMm;
+      expect(ratio).toBeLessThan(1.0);
+      if (ratio > maxAxisRatio) maxAxisRatio = ratio;
+    }
+    expect(maxAxisRatio).toBeGreaterThan(0.98);
+
+    // 3. Cylinder: Pure Cylindricity ⌭ 0.025 touches BOTH R-t/2 and R+t/2 with zero escape!
+    const cylFormTols: ToleranceSpec[] = [
+      { id: 'TC', targetId: 'F001', type: 'cylindricity', valueMm: 0.025, datums: [], active: true },
+    ];
+    const defCyl = deformFaceMesh(fCyl, cylModel, cylFormTols, FULL, VIS);
+    expect(defCyl.utilizationRatio).toBeGreaterThan(0.98);
+    expect(defCyl.utilizationRatio).toBeLessThan(1.0);
+    const halfCylVis = 0.5 * 0.025 * VIS;
+    let minDr = Infinity;
+    let maxDr = -Infinity;
+    for (let i = 0; i < defCyl.positions.length; i += 3) {
+      const r = Math.hypot(defCyl.positions[i], defCyl.positions[i + 1]);
+      const dr = r - 10;
+      if (dr < minDr) minDr = dr;
+      if (dr > maxDr) maxDr = dr;
+      expect(Math.abs(dr)).toBeLessThan(halfCylVis);
+    }
+    expect(maxDr).toBeGreaterThan(halfCylVis * 0.98);
+    expect(minDr).toBeLessThan(-halfCylVis * 0.98);
+
+    // 4. Strength scaling: 50% strength -> ~50% utilization; 0% -> 0%
+    const halfDef = deformFaceMesh(fTop, cylModel, flatTols, { ...FULL, strength: 0.5 }, VIS, assoc, dm);
+    expect(halfDef.utilizationRatio).toBeGreaterThan(0.48);
+    expect(halfDef.utilizationRatio).toBeLessThan(0.51);
+    const zeroDef = deformFaceMesh(fTop, cylModel, flatTols, { ...FULL, strength: 0 }, VIS, assoc, dm);
+    expect(zeroDef.utilizationRatio).toBe(0);
+
+    // 5. Play mode keeps high continuous utilization across the entire animation cycle
+    for (const ph of [0.0, 0.25, 0.5, 0.75, 1.0]) {
+      const playState: DeformState = { ...FULL, playing: true, phase: ph };
+      const dp = deformFaceMesh(fTop, cylModel, flatTols, playState, VIS, assoc, dm);
+      expect(dp.utilizationRatio).toBeGreaterThan(0.97);
+      expect(dp.utilizationRatio).toBeLessThan(1.0);
+    }
+  });
+
+  it('Recovers exact cone taper and keeps deformed cones strictly inside coaxial conical shells across all cone geometries & extreme ampScale', () => {
+    const FULL: DeformState = { ...DEFAULT_DEFORM, strength: 1.0, wave: 0.9, tilt: 0.75, axisBend: 0.8 };
+
+    // A. Built-in Aufnahmestift F005 (45° chamfer cone, ∠ 0.040 A coupled to tilted Datum A)
+    const stift = createAufnahmestiftModel();
+    const fCone = stift.features.find((f) => f.id === 'F005')!;
+    const taperStift = computeConeTaper(fCone);
+    expect(taperStift.rBot).toBeCloseTo(10, 4);
+    expect(taperStift.rTop).toBeCloseTo(7, 4);
+    expect(taperStift.cosA).toBeCloseTo(Math.SQRT1_2, 4);
+
+    const dmStift: DatumMap = { A: 'F001', B: 'A002', C: null };
+    const tolsStift: ToleranceSpec[] = [
+      { id: 'T1', targetId: 'F001', type: 'flatness', valueMm: 0.012, datums: [], active: true },
+      { id: 'T2', targetId: 'F005', type: 'angularity', valueMm: 0.04, datums: ['A'], active: true },
+    ];
+    for (const vis of [85, 500]) {
+      const assoc = computeAllAssociatedDatums(stift, dmStift, tolsStift, FULL, vis);
+      for (const ph of [0.0, 0.22, 0.5, 0.78]) {
+        assertConeStrictlyInZone(
+          fCone,
+          stift,
+          tolsStift,
+          0.04,
+          'angularity',
+          ['A'],
+          { ...FULL, phase: ph, ampScale: vis },
+          vis,
+          dmStift,
+          assoc,
+          vis === 85,
+        );
+      }
+    }
+
+    // Combined envelope for cone surface angularity (∠) must be conical surface shell (isAxisEnvelope=false)
+    // whether F005 OR its centerline A005 is selected!
+    const envF005 = computeCombinedEnvelope(stift, dmStift, tolsStift, null, 'F005')!;
+    const envA005 = computeCombinedEnvelope(stift, dmStift, tolsStift, null, 'A005')!;
+    expect(envF005.isAxisEnvelope).toBe(false);
+    expect(envA005.isAxisEnvelope).toBe(false);
+
+    // B. Tall 21° frustum (R=20 -> 6, L=35), Shallow 10° taper (R=15 -> 10, L=28), Inverted cone (R=6 -> 18),
+    //    Pointed cone (R=16 -> 0, L=25), AND arbitrary 3D-tilted cone at offset origin!
+    const cases: Array<{
+      label: string;
+      origin: [number, number, number];
+      axis: [number, number, number];
+      rBot: number;
+      rTop: number;
+      sMin: number;
+      sMax: number;
+      pointed?: boolean;
+    }> = [
+      { label: 'Tall frustum', origin: [0, 0, 17.5], axis: [0, 0, 1], rBot: 20, rTop: 6, sMin: -17.5, sMax: 17.5 },
+      { label: 'Shallow 10° taper', origin: [0, 0, 14], axis: [0, 0, 1], rBot: 15, rTop: 10, sMin: -14, sMax: 14 },
+      { label: 'Inverted frustum', origin: [0, 0, 15], axis: [0, 0, 1], rBot: 6, rTop: 18, sMin: -15, sMax: 15 },
+      { label: 'Pointed cone', origin: [0, 0, 12.5], axis: [0, 0, 1], rBot: 16, rTop: 0, sMin: -12.5, sMax: 12.5, pointed: true },
+      { label: 'Arbitrary 3D cone', origin: [25, -14, 18], axis: [1, 2, -1], rBot: 18, rTop: 5, sMin: -5, sMax: 35 },
+    ];
+
+    for (const c of cases) {
+      const cone = buildFullConeFeature('F001', c.origin, c.axis, c.rBot, c.rTop, c.sMin, c.sMax);
+      const t = computeConeTaper(cone);
+      expect(t.rBot).toBeCloseTo(c.rBot, 3);
+      expect(t.rTop).toBeCloseTo(c.rTop, 3);
+
+      // Verify exact inner shell apex clipping on pointed cone (parallel slope, no 0.2 distortion!)
+      const shells = computeConeZoneShells(cone, 0.02, 85);
+      if (c.pointed) {
+        expect(shells.inner).not.toBeNull();
+        expect(shells.inner!.rTop).toBeCloseTo(0, 4);
+        expect(shells.inner!.sMax).toBeLessThan(0.5 * t.len);
+        const inSlope = (shells.inner!.rTop - shells.inner!.rBot) / (shells.inner!.sMax - shells.inner!.sMin);
+        expect(inSlope).toBeCloseTo(t.slopeR, 4);
+      }
+
+      const axes = buildDerivedAxes([cone]);
+      const model: CadModel = {
+        id: c.label,
+        name: c.label,
+        source: 'builtin',
+        partNames: ['Kegelteil'],
+        features: [cone, ...axes],
+        bbox: cone.bbox,
+        center: c.origin,
+        diag: 60,
+      };
+      const tols: ToleranceSpec[] = [
+        { id: 'T1', targetId: 'F001', type: 'straightness', valueMm: 0.03, datums: [], active: true },
+      ];
+      assertConeStrictlyInZone(cone, model, tols, 0.03, 'straightness', [], FULL, 85, undefined, null, !c.pointed);
+    }
+
+    // C. Axis tolerance placed directly on cone centerline A005 couples to cone F005 and fills ⌀0.020!
+    const axisOnlyTols: ToleranceSpec[] = [
+      { id: 'T1', targetId: 'A005', type: 'perpendicularity', valueMm: 0.02, datums: ['A'], active: true },
+    ];
+    const assocAx = computeAllAssociatedDatums(stift, dmStift, axisOnlyTols, FULL, 85);
+    const defConeAx = deformFaceMesh(fCone, stift, axisOnlyTols, FULL, 85, assocAx, dmStift);
+    expect(defConeAx.isFreeDeform).toBe(false);
+    expect(defConeAx.utilizationRatio).toBeGreaterThan(0.96);
+    expect(defConeAx.utilizationRatio).toBeLessThan(1.0);
+    const envConeAx = computeCombinedEnvelope(stift, dmStift, axisOnlyTols, null, 'A005')!;
+    expect(envConeAx.isAxisEnvelope).toBe(true);
+  });
+
+  it('Keeps EVERY real OpenCascade-WASM cone in aufnahmestift.step strictly inside its conical tolerance zone at 100% strength', async () => {
+    const buf = new Uint8Array(readFileSync(resolve(SAMPLE_DIR, 'aufnahmestift.step')));
+    const model = await loadStepBuffer(buf, 'aufnahmestift.step');
+    const cones = model.features.filter((f) => f.type === 'cone');
+    const plane = model.features.find((f) => f.type === 'plane')!;
+    expect(cones.length).toBeGreaterThanOrEqual(1);
+
+    const FULL: DeformState = { ...DEFAULT_DEFORM, strength: 1.0, wave: 0.9, tilt: 0.75, axisBend: 0.8 };
+    const dm: DatumMap = { A: plane.id, B: null, C: null };
+
+    for (const cone of cones) {
+      const tols: ToleranceSpec[] = [
+        { id: 'T1', targetId: cone.id, type: 'angularity', valueMm: 0.04, datums: ['A'], active: true },
+      ];
+      const assoc = computeAllAssociatedDatums(model, dm, tols, FULL, 85);
+      assertConeStrictlyInZone(cone, model, tols, 0.04, 'angularity', ['A'], FULL, 85, dm, assoc, true);
+    }
+  });
+});
+
 
 
 

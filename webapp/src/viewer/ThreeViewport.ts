@@ -17,10 +17,13 @@ import {
 } from '../gdt/dinSymbols';
 import {
   computeAllAssociatedDatums,
+  computeConeTaper,
+  computeConeZoneShells,
   deformFaceMesh,
   evaluateDeformedAxisPoint,
   getFeatureLimits,
   resolveToleranceZoneFrame,
+  type ConeShellSegment,
 } from '../gdt/kinematics';
 import {
   createDefaultDatumAssociations,
@@ -1072,21 +1075,30 @@ export class ThreeViewport {
 
         const coreSteps = 24;
         const corePts: Vec3[] = [];
+        const axLim = state.enabled
+          ? getFeatureLimits(feat, this.model, this.tolerances, state, this.datums)
+          : null;
         for (let k = 0; k <= coreSteps; k++) {
           const s = feat.axialMin + (k / coreSteps) * len;
-          const res = state.enabled
-            ? evaluateDeformedAxisPoint(
-                feat,
-                s,
-                this.model,
-                this.tolerances,
-                state,
-                visScale,
-                assoc,
-                this.datums,
-              ).point
-            : vAdd(feat.origin, vScale(feat.axis, s));
-          corePts.push(res);
+          if (state.enabled) {
+            const evalRes = evaluateDeformedAxisPoint(
+              feat,
+              s,
+              this.model,
+              this.tolerances,
+              state,
+              visScale,
+              assoc,
+              this.datums,
+            );
+            corePts.push(evalRes.point);
+            if (axLim?.hasExplicitTol && evalRes.zoneRadiusMm > 1e-9) {
+              const u = Math.min(0.999, evalRes.radialOffsetMm / evalRes.zoneRadiusMm);
+              if (u > maxUtil) maxUtil = u;
+            }
+          } else {
+            corePts.push(vAdd(feat.origin, vScale(feat.axis, s)));
+          }
         }
 
         // Extend centerline smoothly along deformed end tangents
@@ -1134,6 +1146,43 @@ export class ThreeViewport {
       }
       markerGeo.dispose();
     }
+    this.lastDeformMaxUtil = maxUtil;
+
+    // Helper for exact coaxial conical frustum shells (with apex-safe contour rings)
+    const addConeShellSegment = (
+      targetGroup: THREE.Group,
+      centerMid: Vec3,
+      axisDir: Vec3,
+      seg: ConeShellSegment,
+      fillCol: THREE.Color,
+      edgeCol: THREE.Color,
+      opacity: number,
+      renderOrder: number,
+    ) => {
+      const segLen = Math.max(1e-3, seg.sMax - seg.sMin);
+      const segMid = vAdd(centerMid, vScale(axisDir, 0.5 * (seg.sMin + seg.sMax)));
+      const segOrient = buildOrientationMatrix(axisDir, segMid);
+      const coneGeo = new THREE.CylinderGeometry(seg.rTop, seg.rBot, segLen, 40, 1, true);
+      const coneMesh = new THREE.Mesh(
+        coneGeo,
+        new THREE.MeshBasicMaterial({
+          color: fillCol,
+          transparent: true,
+          opacity,
+          side: THREE.DoubleSide,
+          depthWrite: false,
+        }),
+      );
+      coneMesh.applyMatrix4(segOrient);
+      coneMesh.renderOrder = renderOrder;
+      targetGroup.add(coneMesh);
+      if (seg.rBot > 0.02) {
+        this.addContourRing(targetGroup, vAdd(centerMid, vScale(axisDir, seg.sMin)), axisDir, seg.rBot, edgeCol, true);
+      }
+      if (seg.rTop > 0.02) {
+        this.addContourRing(targetGroup, vAdd(centerMid, vScale(axisDir, seg.sMax)), axisDir, seg.rTop, edgeCol, true);
+      }
+    };
 
     // =========================================================================
     // STAGE 2C: Rebuild Individual 3D Tolerance Zones (COUPLED TO LIVE DRF!)
@@ -1205,7 +1254,11 @@ export class ThreeViewport {
             this.addContourRing(this.zoneGroup, vAdd(mid, vScale(zf.axis, -halfLen)), zf.axis, rr, col, true);
             this.addContourRing(this.zoneGroup, vAdd(mid, vScale(zf.axis, halfLen)), zf.axis, rr, col, true);
           }
-        } else if (feat.type === 'cylinder' || feat.type === 'axis') {
+        } else if (
+          feat.type === 'cylinder'
+          || feat.type === 'axis'
+          || (feat.type === 'cone' && usesDiameterZone(tol.type, feat.type))
+        ) {
           // Cylindrical axis tolerance zone ⌀t — coupled to moving Prüfplatte A / Ersatzachse B / DRF!
           const cyl =
             feat.type === 'axis' && feat.parentId
@@ -1241,9 +1294,7 @@ export class ThreeViewport {
           this.addContourRing(this.zoneGroup, vAdd(mid, vScale(zf.axis, -halfLen)), zf.axis, zRad, col, false);
           this.addContourRing(this.zoneGroup, vAdd(mid, vScale(zf.axis, halfLen)), zf.axis, zRad, col, false);
         } else if (feat.type === 'cone') {
-          // Conical frustum tolerance shells coupled to live DRF!
-          const len = Math.max(0.5, feat.axialMax - feat.axialMin);
-          const halfLen = 0.5 * len;
+          // Exact coaxial conical frustum tolerance shells (shared 1:1 with deformFaceMesh!)
           const zf = resolveToleranceZoneFrame(
             tol.type,
             tol.datums,
@@ -1253,44 +1304,10 @@ export class ThreeViewport {
             state.enabled ? floatingFrames.get(feat.id) : null,
           );
           const mid = vAdd(zf.origin, partOff);
-          const orient = buildOrientationMatrix(zf.axis, mid);
-          let rBotSum = 0, rBotCnt = 0, rTopSum = 0, rTopCnt = 0;
-          if (feat.mesh) {
-            const p = feat.mesh.positions;
-            const band = Math.max(0.15, len * 0.18);
-            for (let i = 0; i < p.length; i += 3) {
-              const rel: Vec3 = [p[i] - feat.origin[0], p[i + 1] - feat.origin[1], p[i + 2] - feat.origin[2]];
-              const s = vDot(rel, feat.axis);
-              const perp = vSub(rel, vScale(feat.axis, s));
-              const rr = Math.hypot(perp[0], perp[1], perp[2]);
-              if (s <= feat.axialMin + band) { rBotSum += rr; rBotCnt++; }
-              if (s >= feat.axialMax - band) { rTopSum += rr; rTopCnt++; }
-            }
-          }
-          const rBot = rBotCnt > 0 ? rBotSum / rBotCnt : (feat.radius ?? 10);
-          const rTop = rTopCnt > 0 ? rTopSum / rTopCnt : Math.max(0.5, (feat.radius ?? 10) * 0.65);
-          const cosA = Math.max(0.25, Math.cos(((feat.halfAngleDeg ?? 45) * Math.PI) / 180));
-          const radOff = Math.min(Math.max(rBot, rTop) * 0.35, halfVisual / cosA);
-
-          for (const sign of [-1, 1]) {
-            const rb = Math.max(0.2, rBot + sign * radOff);
-            const rt = Math.max(0.2, rTop + sign * radOff);
-            const coneGeo = new THREE.CylinderGeometry(rt, rb, len, 36, 1, true);
-            const coneMesh = new THREE.Mesh(
-              coneGeo,
-              new THREE.MeshBasicMaterial({
-                color: col,
-                transparent: true,
-                opacity: 0.14,
-                side: THREE.DoubleSide,
-                depthWrite: false,
-              }),
-            );
-            coneMesh.applyMatrix4(orient);
-            coneMesh.renderOrder = 11;
-            this.zoneGroup.add(coneMesh);
-            this.addContourRing(this.zoneGroup, vAdd(mid, vScale(zf.axis, -halfLen)), zf.axis, rb, col, true);
-            this.addContourRing(this.zoneGroup, vAdd(mid, vScale(zf.axis, halfLen)), zf.axis, rt, col, true);
+          const shells = computeConeZoneShells(feat, 0.5 * tol.valueMm, visScale);
+          addConeShellSegment(this.zoneGroup, mid, zf.axis, shells.outer, col, col, 0.14, 11);
+          if (shells.inner) {
+            addConeShellSegment(this.zoneGroup, mid, zf.axis, shells.inner, col, col, 0.14, 11);
           }
         } else if (feat.type === 'sphere') {
           const zf = resolveToleranceZoneFrame(
@@ -1364,23 +1381,119 @@ export class ThreeViewport {
         );
 
         if (!env.isAxisEnvelope) {
-          const halfV = Math.max(0.22, env.maxHalfWidthMm * visScale);
-          for (const sign of [-1, 1]) {
-            const center = vAdd(envZf.origin, vScale(envZf.axis, sign * halfV));
-            this.addPlaneZonePlate(
+          if (targetGeomFeat.type === 'cone') {
+            // Coaxial conical surface envelope around the cone flank (supporting flared datum propagation)
+            const taper = computeConeTaper(targetGeomFeat);
+            const maxR = Math.max(taper.rBot, taper.rTop, 0.5);
+            const cosSafe = Math.max(0.15, taper.cosA);
+            const maxHalfMm = Math.max(env.baseHalfWidthMm, env.topHalfWidthMm, 1e-6);
+            const maxRadOff = maxR * 0.72;
+            let envVisScale = visScale;
+            if ((maxHalfMm * visScale) / cosSafe > maxRadOff) {
+              envVisScale = (maxRadOff * cosSafe) / maxHalfMm;
+            }
+            const radOffBot = (env.baseHalfWidthMm * envVisScale) / cosSafe;
+            const radOffTop = (env.topHalfWidthMm * envVisScale) / cosSafe;
+            const halfLen = 0.5 * taper.len;
+            const mid = vAdd(envZf.origin, partOff);
+
+            addConeShellSegment(
               this.combinedGroup,
-              targetGeomFeat,
-              center,
+              mid,
               envZf.axis,
-              env.radius,
-              0.2,
+              {
+                rBot: taper.rBot + radOffBot,
+                rTop: taper.rTop + radOffTop,
+                sMin: -halfLen,
+                sMax: halfLen,
+              },
               envFillCol,
               envEdgeCol,
-              0.13,
+              0.14,
               14,
-              partOff,
-              envZf.rotateDir,
             );
+
+            const rInBot = taper.rBot - radOffBot;
+            const rInTop = taper.rTop - radOffTop;
+            if (rInBot >= 0 && rInTop >= 0) {
+              addConeShellSegment(
+                this.combinedGroup,
+                mid,
+                envZf.axis,
+                { rBot: rInBot, rTop: rInTop, sMin: -halfLen, sMax: halfLen },
+                envFillCol,
+                envEdgeCol,
+                0.14,
+                14,
+              );
+            } else if ((rInBot > 0 || rInTop > 0) && Math.abs(rInTop - rInBot) > 1e-8) {
+              const uZero = clamp(-rInBot / (rInTop - rInBot), 0, 1);
+              const sZero = -halfLen + uZero * taper.len;
+              const sInMin = rInBot <= 0 ? sZero : -halfLen;
+              const sInMax = rInTop <= 0 ? sZero : halfLen;
+              if (sInMax - sInMin > 1e-3) {
+                addConeShellSegment(
+                  this.combinedGroup,
+                  mid,
+                  envZf.axis,
+                  {
+                    rBot: Math.max(0, rInBot <= 0 ? 0 : rInBot),
+                    rTop: Math.max(0, rInTop <= 0 ? 0 : rInTop),
+                    sMin: sInMin,
+                    sMax: sInMax,
+                  },
+                  envFillCol,
+                  envEdgeCol,
+                  0.14,
+                  14,
+                );
+              }
+            }
+          } else if (targetGeomFeat.type === 'cylinder') {
+            // Coaxial cylindrical surface envelope (e.g. pure Cylindricity)
+            const R = targetGeomFeat.radius ?? 10;
+            const len = Math.max(1, targetGeomFeat.axialMax - targetGeomFeat.axialMin);
+            const halfLen = 0.5 * len;
+            const mid = vAdd(envZf.origin, partOff);
+            const orient = buildOrientationMatrix(envZf.axis, mid);
+            const halfV = Math.max(0.22, env.maxHalfWidthMm * visScale);
+            for (const rr of [Math.max(0.4, R - halfV), R + halfV]) {
+              const cGeo = new THREE.CylinderGeometry(rr, rr, len, 40, 1, true);
+              const cMesh = new THREE.Mesh(
+                cGeo,
+                new THREE.MeshBasicMaterial({
+                  color: envFillCol,
+                  transparent: true,
+                  opacity: 0.13,
+                  side: THREE.DoubleSide,
+                  depthWrite: false,
+                }),
+              );
+              cMesh.applyMatrix4(orient);
+              cMesh.renderOrder = 14;
+              this.combinedGroup.add(cMesh);
+              this.addContourRing(this.combinedGroup, vAdd(mid, vScale(envZf.axis, -halfLen)), envZf.axis, rr, envEdgeCol, true);
+              this.addContourRing(this.combinedGroup, vAdd(mid, vScale(envZf.axis, halfLen)), envZf.axis, rr, envEdgeCol, true);
+            }
+          } else {
+            const halfV = Math.max(0.22, env.maxHalfWidthMm * visScale);
+            for (const sign of [-1, 1]) {
+              const center = vAdd(envZf.origin, vScale(envZf.axis, sign * halfV));
+              this.addPlaneZonePlate(
+                this.combinedGroup,
+                targetGeomFeat,
+                center,
+                envZf.axis,
+                env.radius,
+                0.2,
+                envFillCol,
+                envEdgeCol,
+                0.13,
+                14,
+                partOff,
+                envZf.rotateDir,
+              );
+            }
           }
         } else {
           // True 3D Conical Frustum Envelope coupled to live moving DRF!

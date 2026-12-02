@@ -1,6 +1,6 @@
 import type { CadFeature, CadModel } from '../cad/types';
 import { vDot, vSub } from '../cad/vec3';
-import { TOL_META } from './dinSymbols';
+import { TOL_META, usesDiameterZone } from './dinSymbols';
 import type {
   CombinedEnvelope,
   DatumLabel,
@@ -11,7 +11,7 @@ import type {
 
 function findRelatedCylinderOrAxis(model: CadModel, feat: CadFeature): CadFeature[] {
   const res: CadFeature[] = [feat];
-  if (feat.type === 'cylinder') {
+  if (feat.type === 'cylinder' || feat.type === 'cone') {
     const child = model.features.find((f) => f.type === 'axis' && f.parentId === feat.id);
     if (child) res.push(child);
   } else if (feat.type === 'axis' && feat.parentId) {
@@ -72,7 +72,7 @@ export function computeCombinedEnvelope(
   const warnings: string[] = [];
   const datumChain: DatumLabel[] = [];
 
-  const isAxisLike = target.type === 'cylinder' || target.type === 'axis' || target.type === 'cone';
+  const isAxialTarget = target.type === 'cylinder' || target.type === 'axis' || target.type === 'cone';
   const cylRef =
     target.type === 'axis' && target.parentId
       ? model.features.find((f) => f.id === target.parentId) ?? target
@@ -92,6 +92,13 @@ export function computeCombinedEnvelope(
   } else if (ownForm.length > 0) {
     governingTol = ownForm.reduce((a, b) => (a.valueMm <= b.valueMm ? a : b));
   }
+
+  const govTargetFeat = governingTol
+    ? model.features.find((f) => f.id === governingTol!.targetId) ?? target
+    : target;
+  const isAxisEnvelope = governingTol
+    ? usesDiameterZone(governingTol.type, govTargetFeat.type)
+    : isAxialTarget;
 
   let ownBaseContribution = 0;
   let ownTopContribution = 0;
@@ -183,7 +190,7 @@ export function computeCombinedEnvelope(
     const dm = TOL_META[dTol.type];
     const tD = dTol.valueMm;
 
-    if (!isAxisLike && target.type === 'plane') {
+    if (!isAxialTarget && target.type === 'plane') {
       // Plane target relative to datum
       const targetR = Math.max(1, target.radius ?? 10);
       if (dFeat.type === 'plane') {
@@ -292,7 +299,7 @@ export function computeCombinedEnvelope(
     baseHalfWidthMm: 0.5 * wcBase,
     topHalfWidthMm: 0.5 * wcTop,
     maxHalfWidthMm: 0.5 * worstCaseMm,
-    isAxisEnvelope: isAxisLike,
+    isAxisEnvelope,
     datumChain,
     contributors,
     warnings,
