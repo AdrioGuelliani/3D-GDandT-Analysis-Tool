@@ -117,7 +117,7 @@ export class AppController {
     playing: false,
     phase: 0.22,
     speed: 0.4,
-    strength: 0.92,
+    strength: 1.0,
     ampScale: 85,
     wave: 0.9,
     tilt: 0.75,
@@ -641,7 +641,7 @@ export class AppController {
     } else if (!hasActiveTol) {
       badge.textContent = freeMm > 1e-6 ? `Frei (${formatUm(freeMm)})` : 'Keine Toleranz';
     } else {
-      const pct = Math.min(99, tel.maxUtilPct);
+      const pct = Math.min(100, tel.maxUtilPct);
       badge.textContent = pct > 0 ? `Max ${pct}% · In Zone ✓` : 'In Zone ✓';
     }
   }
@@ -1293,8 +1293,20 @@ export class AppController {
     }
 
     const tolTargets = [...new Set(this.tolerances.filter((t) => t.active).map((t) => t.targetId))];
+    const envFeat = this.model.features.find((f) => f.id === env.targetId);
+    const envGeomType =
+      envFeat?.type === 'axis' && envFeat.parentId
+        ? this.model.features.find((f) => f.id === envFeat.parentId)?.type ?? env.targetType
+        : env.targetType;
+    const envKindLabel = env.isAxisEnvelope
+      ? 'Kegelstumpf (⌀)'
+      : envGeomType === 'cone'
+        ? 'Kegelmantelzone'
+        : envGeomType === 'cylinder'
+          ? 'Zylindermantelzone'
+          : 'Ebenenzone';
     const selHtml = `<div class="form-row">`
-      + `<label class="form-label"><span>Ziel der Hüllzone</span><span>${env.isAxisEnvelope ? 'Kegelstumpf (⌀)' : 'Ebenenzone'}</span></label>`
+      + `<label class="form-label"><span>Ziel der Hüllzone</span><span>${envKindLabel}</span></label>`
       + `<select id="env-target-sel" class="form-select">`
       + `<option value="" ${!this.envelopeTargetOverride ? 'selected' : ''}>Automatisch (${env.targetId})</option>`
       + tolTargets
