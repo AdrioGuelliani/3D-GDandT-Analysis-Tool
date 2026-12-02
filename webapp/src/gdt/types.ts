@@ -112,6 +112,10 @@ export interface DeformState {
   showCenterlines: boolean;
   showFcfLabels: boolean;
   showProbe: boolean;
+  /** Render part surfaces translucently (X-Ray mode) to inspect internal centerlines, bores & zones. */
+  transparentPart?: boolean;
+  /** Surface opacity in transparent mode (0.10–0.75, default 0.26). */
+  partOpacity?: number;
   /** Visual size multiplier for ISO 5459 contact-point spheres (default 1.0). */
   contactPointScale?: number;
   /**
@@ -144,6 +148,10 @@ export interface AssociatedAxisDatum {
   origin: Vec3;
   axis: Vec3;
   radius: number;
+  /** Optional tapered end radius at axialMin (for conical datums; defaults to radius). */
+  radiusMin?: number;
+  /** Optional tapered end radius at axialMax (for conical datums; defaults to radius). */
+  radiusMax?: number;
   axialMin: number;
   axialMax: number;
   isInternal: boolean;

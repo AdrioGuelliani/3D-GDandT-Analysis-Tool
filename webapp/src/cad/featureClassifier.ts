@@ -423,29 +423,64 @@ export function classifyBrepFace(
         zMax = -Infinity;
       let uSum = 0,
         vSum = 0;
-      for (const p of verts) {
+      // Exact meridian-plane least-squares cone axis center: m_i = unit(axis × n_i), m_i · (c - p_i) = 0
+      let a00 = 0,
+        a01 = 0,
+        a11 = 0,
+        b0 = 0,
+        b1 = 0;
+      for (let i = 0; i < nVerts; i++) {
+        const p = verts[i];
+        const n = vNorms[i];
         const z = vDot(p, axis);
         if (z < zMin) zMin = z;
         if (z > zMax) zMax = z;
-        uSum += vDot(p, e1);
-        vSum += vDot(p, e2);
+        const pu = vDot(p, e1);
+        const pv = vDot(p, e2);
+        uSum += pu;
+        vSum += pv;
+
+        const mRaw = vCross(axis, n);
+        const mLen = vNorm(mRaw);
+        if (mLen > 1e-4) {
+          const m = vScale(mRaw, 1 / mLen);
+          const mu = vDot(m, e1);
+          const mv = vDot(m, e2);
+          const rhs = mu * pu + mv * pv;
+          a00 += mu * mu;
+          a01 += mu * mv;
+          a11 += mv * mv;
+          b0 += mu * rhs;
+          b1 += mv * rhs;
+        }
       }
+      const detM = a00 * a11 - a01 * a01;
+      const uC = detM > 1e-8 ? (a11 * b0 - a01 * b1) / detM : uSum * invN;
+      const vC = detM > 1e-8 ? (a00 * b1 - a01 * b0) / detM : vSum * invN;
+
       const length = zMax - zMin;
       const zMid = 0.5 * (zMin + zMax);
       const origin: Vec3 = vAdd(
-        vAdd(vScale(e1, uSum * invN), vScale(e2, vSum * invN)),
+        vAdd(vScale(e1, uC), vScale(e2, vC)),
         vScale(axis, zMid),
       );
       let maxR = 0;
-      for (const p of verts) {
-        const rel = vSub(p, origin);
-        const rad = vNorm(vSub(rel, vScale(axis, vDot(rel, axis))));
+      let radialSignSum = 0;
+      for (let i = 0; i < nVerts; i++) {
+        const rel = vSub(verts[i], origin);
+        const radVec = vSub(rel, vScale(axis, vDot(rel, axis)));
+        const rad = vNorm(radVec);
         if (rad > maxR) maxR = rad;
+        if (rad > 1e-5) {
+          radialSignSum += vDot(vNorms[i], radVec) / rad;
+        }
       }
+      const isInternal = radialSignSum < 0;
       if (length > 0.15 && maxR > 0.3) {
+        const kindLbl = isInternal ? 'Innenkegel' : 'Kegel';
         return {
           id,
-          name: `${id} – Kegel (${fmt1(halfAngleDeg)}°, L=${fmt1(length)})`,
+          name: `${id} – ${kindLbl} (${fmt1(halfAngleDeg)}°, L=${fmt1(length)})`,
           partName,
           type: 'cone',
           derived: false,
@@ -456,7 +491,7 @@ export function classifyBrepFace(
           radius: maxR,
           length,
           halfAngleDeg,
-          isInternal: false,
+          isInternal,
           area: totalArea,
           bbox,
           axialMin: zMin - zMid,
@@ -593,7 +628,9 @@ export function mergeSplitCylindersAndFilterFillets(solidFeatures: CadFeature[])
   for (let i = 0; i < solidFeatures.length; i++) {
     if (consumed.has(i)) continue;
     const base = solidFeatures[i];
-    if (base.type !== 'cylinder' || !base.mesh || base.radius === null || base.length === null) {
+    const isCyl = base.type === 'cylinder';
+    const isCone = base.type === 'cone';
+    if ((!isCyl && !isCone) || !base.mesh || base.radius === null || base.length === null) {
       merged.push(base);
       continue;
     }
@@ -610,7 +647,7 @@ export function mergeSplitCylindersAndFilterFillets(solidFeatures: CadFeature[])
       if (consumed.has(j)) continue;
       const cand = solidFeatures[j];
       if (
-        cand.type !== 'cylinder'
+        cand.type !== base.type
         || !cand.mesh
         || cand.radius === null
         || cand.length === null
@@ -618,7 +655,14 @@ export function mergeSplitCylindersAndFilterFillets(solidFeatures: CadFeature[])
       ) {
         continue;
       }
-      if (Math.abs(cand.radius - R) > radTol) continue;
+      if (isCyl && Math.abs(cand.radius - R) > radTol) continue;
+      if (
+        isCone
+        && (Math.abs(cand.radius - R) > Math.max(0.15, 0.025 * R)
+          || Math.abs((cand.halfAngleDeg ?? 0) - (base.halfAngleDeg ?? 0)) > 1.2)
+      ) {
+        continue;
+      }
       const dotAx = vDot(ax, cand.axis);
       if (Math.abs(dotAx) < 0.9985) continue;
 
@@ -632,7 +676,7 @@ export function mergeSplitCylindersAndFilterFillets(solidFeatures: CadFeature[])
       );
       if (perp > radTol) continue;
 
-      // Require matching axial interval so distinct stepped/spaced coaxial bores remain separate
+      // Require matching axial interval so distinct stepped/spaced coaxial features remain separate
       const sign = dotAx >= 0 ? 1 : -1;
       const cOriginZ = vDot(cand.origin, ax);
       const candZ0 = Math.min(cOriginZ + sign * cand.axialMin, cOriginZ + sign * cand.axialMax);
@@ -657,7 +701,9 @@ export function mergeSplitCylindersAndFilterFillets(solidFeatures: CadFeature[])
         if (z < zMin) zMin = z;
         if (z > zMax) zMax = z;
       }
-      const avgR = group.reduce((acc, g) => acc + (g.radius ?? R), 0) / group.length;
+      const avgR = isCone
+        ? group.reduce((acc, g) => Math.max(acc, g.radius ?? R), R)
+        : group.reduce((acc, g) => acc + (g.radius ?? R), 0) / group.length;
       const cu = group.reduce((acc, g) => acc + vDot(g.origin, e1), 0) / group.length;
       const cv = group.reduce((acc, g) => acc + vDot(g.origin, e2), 0) / group.length;
       const zMid = 0.5 * (zMin + zMax);
@@ -677,23 +723,25 @@ export function mergeSplitCylindersAndFilterFillets(solidFeatures: CadFeature[])
       };
     }
 
-    // Demote remaining standalone <=100° edge fillets/blends to non-selectable freeform
-    const mergedArcDeg = computeCylinderArcSpanDeg(feat.mesh!.positions, feat.origin, feat.axis);
-    if (mergedArcDeg < 105) {
-      merged.push({
-        ...feat,
-        type: 'freeform',
-        selectable: false,
-        radius: null,
-        length: null,
-        halfAngleDeg: null,
-        isInternal: false,
-        axialMin: 0,
-        axialMax: 0,
-      });
-    } else {
-      merged.push(feat);
+    // Demote remaining standalone <=100° edge fillets/blends (cylinders only) to non-selectable freeform
+    if (isCyl) {
+      const mergedArcDeg = computeCylinderArcSpanDeg(feat.mesh!.positions, feat.origin, feat.axis);
+      if (mergedArcDeg < 105) {
+        merged.push({
+          ...feat,
+          type: 'freeform',
+          selectable: false,
+          radius: null,
+          length: null,
+          halfAngleDeg: null,
+          isInternal: false,
+          axialMin: 0,
+          axialMax: 0,
+        });
+        continue;
+      }
     }
+    merged.push(feat);
   }
 
   return merged;
@@ -887,12 +935,16 @@ export function subdivideFeatureMesh(feat: CadFeature): void {
   };
 }
 
-/** Generate ISO 17450 derived centerlines (A001, A002, ...) for all classified cylinders. */
+/** Generate ISO 17450 derived centerlines (A001, A002, ...) for all classified cylinders and cones. */
 export function buildDerivedAxes(integralFeatures: CadFeature[]): CadFeature[] {
   const axes: CadFeature[] = [];
   let idx = 1;
-  for (const f of integralFeatures) {
-    if (f.type !== 'cylinder' || !f.selectable) continue;
+  // Emit cylinder axes first so existing built-in cylinder axis IDs remain stable, then cone axes.
+  const ordered = [
+    ...integralFeatures.filter((f) => f.selectable && f.type === 'cylinder'),
+    ...integralFeatures.filter((f) => f.selectable && f.type === 'cone'),
+  ];
+  for (const f of ordered) {
     const aid = `A${String(idx++).padStart(3, '0')}`;
     const pMin = vAdd(f.origin, vScale(f.axis, f.axialMin));
     const pMax = vAdd(f.origin, vScale(f.axis, f.axialMax));
@@ -916,7 +968,7 @@ export function buildDerivedAxes(integralFeatures: CadFeature[]): CadFeature[] {
       axis: [...f.axis],
       radius: f.radius,
       length: f.length,
-      halfAngleDeg: null,
+      halfAngleDeg: f.type === 'cone' ? f.halfAngleDeg : null,
       isInternal: f.isInternal,
       area: 0,
       bbox,

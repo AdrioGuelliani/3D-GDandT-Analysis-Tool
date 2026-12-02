@@ -601,20 +601,21 @@ export class ThreeViewport {
       .map((e) => e.mesh);
     const hitsRaw = this.raycaster.intersectObjects(visibleMeshes, false);
 
+    const globalTransparent = Boolean(this.deformState?.transparentPart);
     const byId = new Map<string, HitCandidate & { ghostBias: number }>();
     for (const h of hitsRaw) {
       const fid = h.object.userData.featureId as string | undefined;
       if (!fid || byId.has(fid)) continue;
       const feat = this.model.features.find((f) => f.id === fid);
       if (!feat || !feat.selectable) continue;
-      const isGhost = this.getPartMode(feat.partName) === 'ghost';
+      const isGhost = this.getPartMode(feat.partName) === 'ghost' || globalTransparent;
       byId.set(fid, {
         id: feat.id,
         name: feat.name,
         type: feat.type,
         distance: h.distance,
         derived: false,
-        // Solid faces win over translucent ghosted housings on direct click; Shift+Click still cycles through ghosts!
+        // Solid faces win over translucent ghosted housings on direct click; centerlines win over transparent walls!
         ghostBias: isGhost ? 1 : 0,
       });
     }
@@ -625,21 +626,16 @@ export class ThreeViewport {
       for (const feat of this.model.features) {
         if (!feat.derived || feat.type !== 'axis') continue;
         if (this.getPartMode(feat.partName) === 'hidden') continue;
-        const len = Math.max(1, feat.axialMax - feat.axialMin);
-        const pad = len * 0.16;
-        const s0 = feat.axialMin - pad;
-        const s1 = feat.axialMax + pad;
-        let bestDistPx = Infinity;
-        let bestCamDist = Infinity;
-        let prev2D: { x: number; y: number; camD: number } | null = null;
-
-        for (let k = 0; k <= 12; k++) {
-          const s = s0 + (k / 12) * (s1 - s0);
-          const rawPt =
+        const len = Math.max(1e-3, feat.axialMax - feat.axialMin);
+        const pad = this.getCenterlinePad(feat);
+        const corePts: Vec3[] = [];
+        for (let k = 0; k <= 10; k++) {
+          const s = feat.axialMin + (k / 10) * len;
+          const pt =
             this.deformState && this.deformState.enabled
               ? evaluateDeformedAxisPoint(
                   feat,
-                  clamp(s, feat.axialMin, feat.axialMax),
+                  s,
                   this.model,
                   this.tolerances,
                   this.deformState,
@@ -648,6 +644,21 @@ export class ThreeViewport {
                   this.datums,
                 ).point
               : vAdd(feat.origin, vScale(feat.axis, s));
+          corePts.push(pt);
+        }
+        const pFirst = corePts[0];
+        const pLast = corePts[corePts.length - 1];
+        const tanStart = vUnit(vSub(corePts[Math.min(2, corePts.length - 1)], pFirst));
+        const tanEnd = vUnit(vSub(pLast, corePts[Math.max(0, corePts.length - 3)]));
+        const extStart = vSub(pFirst, vScale(tanStart, pad));
+        const extEnd = vAdd(pLast, vScale(tanEnd, pad));
+        const samplePts = [extStart, ...corePts, extEnd];
+
+        let bestDistPx = Infinity;
+        let bestCamDist = Infinity;
+        let prev2D: { x: number; y: number; camD: number } | null = null;
+
+        for (const rawPt of samplePts) {
           const pt = this.shiftPt(rawPt, feat.partName);
           const p2 = this.projectToScreen(pt);
           if (!p2) {
@@ -665,13 +676,15 @@ export class ThreeViewport {
         }
 
         if (bestDistPx <= 11) {
+          // When global Transparent mode is on, centerlines stay ghostBias=0 so they can be picked straight through translucent parts!
+          const partGhost = !globalTransparent && this.getPartMode(feat.partName) === 'ghost';
           byId.set(feat.id, {
             id: feat.id,
             name: feat.name,
             type: 'axis',
             distance: bestCamDist,
             derived: true,
-            ghostBias: this.getPartMode(feat.partName) === 'ghost' ? 1 : 0,
+            ghostBias: partGhost ? 1 : 0,
           });
         }
       }
@@ -680,6 +693,14 @@ export class ThreeViewport {
     return [...byId.values()]
       .sort((a, b) => a.ghostBias - b.ghostBias || a.distance - b.distance)
       .map(({ ghostBias: _g, ...rest }) => rest);
+  }
+
+  private getCenterlinePad(feat: CadFeature): number {
+    const len = Math.max(1, feat.axialMax - feat.axialMin);
+    if (feat.halfAngleDeg !== null && feat.halfAngleDeg !== undefined) {
+      return Math.max(len * 0.2, Math.min(Math.max(len * 0.95, 3.5), (feat.radius ?? 5) * 0.45));
+    }
+    return len * 0.16;
   }
 
   private getActiveCamera(): THREE.Camera {
@@ -725,12 +746,15 @@ export class ThreeViewport {
     const useColors = this.assemblyView.colorByPart && this.model.partNames.length > 1;
     const edgeColor = this.isLightTheme ? 0x334155 : 0x0f172a;
     const edgeOpacity = this.isLightTheme ? 0.55 : 0.72;
+    const globalTransparent = Boolean(this.deformState?.transparentPart);
+    const baseTransAlpha = clamp(this.deformState?.partOpacity ?? 0.26, 0.08, 0.85);
 
     for (const entry of this.faceEntries) {
       const id = entry.feat.id;
       const mode = this.getPartMode(entry.feat.partName);
       const isHidden = mode === 'hidden';
       const isGhost = mode === 'ghost';
+      const isTransparent = isGhost || globalTransparent;
 
       entry.mesh.visible = !isHidden;
       if (entry.edges) entry.edges.visible = !isHidden;
@@ -761,23 +785,38 @@ export class ThreeViewport {
       entry.material.emissive.setHex(emissive);
       entry.material.emissiveIntensity = emissiveInt;
 
-      const wantTransparent = isGhost;
-      const wantOpacity = isGhost ? (id === this.selectedId ? 0.55 : 0.22) : 1.0;
+      const ghostAlpha = isGhost ? 0.22 : baseTransAlpha;
+      const wantTransparent = isTransparent;
+      const wantOpacity = isTransparent
+        ? id === this.selectedId
+          ? Math.min(0.62, ghostAlpha + 0.26)
+          : id === this.hoveredId
+            ? Math.min(0.50, ghostAlpha + 0.14)
+            : ghostAlpha
+        : 1.0;
       if (
         entry.material.transparent !== wantTransparent
         || Math.abs(entry.material.opacity - wantOpacity) > 1e-3
       ) {
         entry.material.transparent = wantTransparent;
         entry.material.opacity = wantOpacity;
-        entry.material.depthWrite = !isGhost;
+        entry.material.depthWrite = !isTransparent;
         entry.material.needsUpdate = true;
       }
-      entry.mesh.renderOrder = isGhost ? 2 : 0;
+      entry.mesh.renderOrder = isTransparent ? 2 : 0;
 
       if (entry.edges) {
         const em = entry.edges.material as THREE.LineBasicMaterial;
         em.color.setHex(id === this.selectedId ? 0x7c2d12 : edgeColor);
-        em.opacity = isGhost ? 0.26 : id === this.selectedId ? 0.95 : edgeOpacity;
+        em.opacity = isTransparent
+          ? id === this.selectedId
+            ? 0.88
+            : isGhost
+              ? 0.26
+              : 0.36
+          : id === this.selectedId
+            ? 0.95
+            : edgeOpacity;
       }
     }
   }
@@ -1024,8 +1063,9 @@ export class ThreeViewport {
         if (!feat.derived || feat.type !== 'axis') continue;
         if (this.getPartMode(feat.partName) === 'hidden') continue;
         const partOff = this.getPartOffset(feat.partName);
-        const len = Math.max(1, feat.axialMax - feat.axialMin);
-        const pad = len * 0.16;
+        const len = Math.max(1e-3, feat.axialMax - feat.axialMin);
+        const pad = this.getCenterlinePad(feat);
+        const totalAxisLen = len + 2 * pad;
         const isSel = feat.id === this.selectedId;
         const isHov = feat.id === this.hoveredId;
         const isDrop = feat.id === this.dropTargetId;
@@ -1065,10 +1105,11 @@ export class ThreeViewport {
         const baseAxisHex = this.getPartDerivedHex(feat.partName);
         const axisHex = isDrop ? 0x06b6d4 : isSel ? 0xf97316 : isHov ? 0x38bdf8 : baseAxisHex;
         const lineGeo = new THREE.BufferGeometry().setFromPoints(allPts);
+        const dashUnit = Math.max(0.65, Math.min(totalAxisLen * 0.14, Math.max(1.2, len * 0.09)));
         const lineMat = new THREE.LineDashedMaterial({
           color: axisHex,
-          dashSize: Math.max(1.2, len * 0.09),
-          gapSize: Math.max(0.6, len * 0.04),
+          dashSize: dashUnit,
+          gapSize: dashUnit * 0.48,
           depthTest: false,
           transparent: true,
           opacity: isSel || isHov || isDrop ? 1.0 : 0.92,
@@ -1517,7 +1558,7 @@ export class ThreeViewport {
           this.assocDatumGroup,
           vAdd(orig, vScale(aa.axis, aa.axialMin)),
           aa.axis,
-          aa.radius,
+          aa.radiusMin ?? aa.radius,
           ringCol,
           isGm,
         );
@@ -1525,7 +1566,7 @@ export class ThreeViewport {
           this.assocDatumGroup,
           vAdd(orig, vScale(aa.axis, aa.axialMax)),
           aa.axis,
-          aa.radius,
+          aa.radiusMax ?? aa.radius,
           ringCol,
           isGm,
         );
@@ -1699,7 +1740,9 @@ export class ThreeViewport {
       const br = Math.round(baseCol.r * 255);
       const bg = Math.round(baseCol.g * 255);
       const bb = Math.round(baseCol.b * 255);
-      const alpha = mode === 'ghost' ? 0.24 : 1;
+      const globalTrans = Boolean(this.deformState?.transparentPart);
+      const transAlpha = clamp(this.deformState?.partOpacity ?? 0.26, 0.08, 0.85);
+      const alpha = mode === 'ghost' ? 0.24 : globalTrans ? transAlpha : 1;
 
       const arr = idx.array;
       for (let i = 0; i < arr.length; i += 3) {
