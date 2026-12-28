@@ -18,7 +18,7 @@
           <span class="brand-mark">⏥</span>
           <div>
             <h1>GD&amp;T Studio 3D</h1>
-            <div class="brand-sub">DIN EN ISO 1101 · 5459 · SDT</div>
+            <div class="brand-sub">DIN EN ISO 1101 · 5459 · 14405</div>
           </div>
         </div>
 
@@ -149,6 +149,7 @@
             <div class="panel-body">
               <div id="drf-slots" class="drf-slots"></div>
               <div class="dof-pills" id="drf-dof-pills"></div>
+              <div id="drf-spec-switcher"></div>
               <div id="drf-assoc-summary"></div>
               <div id="drf-warnings"></div>
             </div>
@@ -272,42 +273,55 @@
                 <select id="tol-target" class="form-select"></select>
               </div>
 
-              <div class="form-row">
-                <span class="form-label">
-                  <span>Toleranzart (kontextsensitiv)</span>
-                  <span id="tol-compat-hint" style="font-weight: 400"></span>
-                </span>
-                <div id="tol-type-grid" class="tol-type-grid"></div>
+              <div class="sdt-tabs" id="editor-mode-tabs" role="tablist">
+                <button type="button" class="sdt-tab active" data-editor-tab="gdt" role="tab" aria-selected="true">
+                  Form &amp; Lage
+                </button>
+                <button type="button" class="sdt-tab" data-editor-tab="size" role="tab" aria-selected="false">
+                  Größenmaß (LP)
+                </button>
               </div>
 
-              <div class="form-row">
-                <label class="form-label" for="tol-val">
-                  <span>Toleranzwert (mm)</span>
-                  <span id="tol-val-um" class="pb-mono">20 µm</span>
-                </label>
-                <input
-                  type="number"
-                  id="tol-val"
-                  class="form-input form-input-mono"
-                  min="0.001"
-                  max="5"
-                  step="0.005"
-                  value="0.020"
-                />
-                <div class="preset-row" id="tol-presets"></div>
+              <div id="editor-gdt-pane" class="editor-pane">
+                <div class="form-row">
+                  <span class="form-label">
+                    <span>Toleranzart (kontextsensitiv)</span>
+                    <span id="tol-compat-hint" style="font-weight: 400"></span>
+                  </span>
+                  <div id="tol-type-grid" class="tol-type-grid"></div>
+                </div>
+
+                <div class="form-row">
+                  <label class="form-label" for="tol-val">
+                    <span>Toleranzwert (mm)</span>
+                    <span id="tol-val-um" class="pb-mono">20 µm</span>
+                  </label>
+                  <input
+                    type="number"
+                    id="tol-val"
+                    class="form-input form-input-mono"
+                    min="0.001"
+                    max="5"
+                    step="0.005"
+                    value="0.020"
+                  />
+                  <div class="preset-row" id="tol-presets"></div>
+                </div>
+
+                <div class="form-row" id="tol-drf-row">
+                  <span class="form-label">
+                    <span>Bezugssystem (DRF)</span>
+                    <span id="tol-drf-hint" style="font-weight: 400"></span>
+                  </span>
+                  <div class="drf-pick-row" id="tol-drf-picks"></div>
+                </div>
+
+                <button type="button" id="btn-add-tol" class="btn btn-primary">
+                  + Toleranz hinzufügen
+                </button>
               </div>
 
-              <div class="form-row" id="tol-drf-row">
-                <span class="form-label">
-                  <span>Bezugssystem (DRF)</span>
-                  <span id="tol-drf-hint" style="font-weight: 400"></span>
-                </span>
-                <div class="drf-pick-row" id="tol-drf-picks"></div>
-              </div>
-
-              <button type="button" id="btn-add-tol" class="btn btn-primary">
-                + Toleranz hinzufügen
-              </button>
+              <div id="editor-size-pane" class="editor-pane" style="display: none"></div>
             </div>
           </section>
 

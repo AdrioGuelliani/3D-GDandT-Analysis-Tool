@@ -42,7 +42,20 @@ import {
   resolveToleranceZoneFrame,
 } from '../gdt/kinematics';
 import { runSdtSimulation } from '../gdt/sdtSolver';
-import type { AssemblyMate, DatumAssociationMap, DatumMap, DeformState, ToleranceSpec } from '../gdt/types';
+import {
+  detectSizeFeatureCandidate,
+  findOppositeParallelPlanes,
+  formatSizeSpecLabel,
+  measureTwoPointSize,
+} from '../gdt/sizeTolerance';
+import type {
+  AssemblyMate,
+  DatumAssociationMap,
+  DatumMap,
+  DeformState,
+  SizeToleranceSpec,
+  ToleranceSpec,
+} from '../gdt/types';
 import {
   cloneProjectRecord,
   createProjectId,
@@ -900,7 +913,7 @@ describe('Coupled ISO 1101 / ISO 5459 Kinematics & 5 Reference Scenarios', () =>
     }
   });
 
-  it('Scenario 4: Coaxiality zone ◎ ⌀0.030 B centers and aligns strictly on live shifted/tilted associated axis B', () => {
+  it('Scenario 4: Coaxiality zone ◎ ⌀0.030 B uses independent primary axis B, while ◎ ⌀0.030 A|B constrains B ⊥ A', () => {
     const model = createFlangeAssemblyModel();
     const aB = model.features.find((f) => f.id === 'A002')!;
     const aTarget = model.features.find((f) => f.id === 'A005')!;
@@ -911,32 +924,40 @@ describe('Coupled ISO 1101 / ISO 5459 Kinematics & 5 Reference Scenarios', () =>
 
     const assoc = computeAllAssociatedDatums(model, datums, tols, FREE_STATE, VIS);
     const apA = assoc.planesByLabel.A!;
-    const aaB = assoc.axesByLabel.B!;
-    expect(aaB).toBeDefined();
-    // ISO 5459 secondary axis B must be strictly perpendicular to primary plane A!
-    expect(Math.abs(vDot(aaB.axis, apA.normal))).toBeCloseTo(1.0, 6);
-    // Verify aaB.origin is the s=0 anchor so aaB.origin + aaB.axis*midS lands right at deformed B's axial midpoint
+    const aaBGlobal = assoc.axesByLabel.B!;
+    const aaBPrimary = assoc.bySequence?.['B']?.axesByLabel.B!;
+    expect(aaBGlobal).toBeDefined();
+    expect(aaBPrimary).toBeDefined();
+    // In global hierarchy [A|B], secondary axis B is strictly perpendicular to primary plane A
+    expect(Math.abs(vDot(aaBGlobal.axis, apA.normal))).toBeCloseTo(1.0, 6);
+    // Verify aaBPrimary.origin is the s=0 anchor so aaBPrimary.origin + aaBPrimary.axis*midS lands right at deformed B's midpoint
     const midSB = 0.5 * (aB.axialMin + aB.axialMax);
-    const midPtB = vAdd(aaB.origin, vScale(aaB.axis, midSB));
+    const midPtB = vAdd(aaBPrimary.origin, vScale(aaBPrimary.axis, midSB));
     expect(Math.abs(midPtB[2] - (aB.origin[2] + midSB))).toBeLessThan(2.0);
 
-    const zfCoax = resolveToleranceZoneFrame('coaxiality', ['B'], aTarget, model, assoc);
-    expect(zfCoax.coupledToDatum).toBe(true);
-    expect(Math.abs(vDot(zfCoax.axis, aaB.axis))).toBeCloseTo(1.0, 6);
-    // Coaxiality zone center MUST lie dead-center on associated axis B!
-    const relB = vSub(zfCoax.origin, aaB.origin);
-    const perpToB = vSub(relB, vScale(aaB.axis, vDot(relB, aaB.axis)));
+    // 1) ◎ ⌀0.030 | B builds its OWN DRF [B] where B is PRIMARY (independent of Datum A!)
+    const zfCoaxB = resolveToleranceZoneFrame('coaxiality', ['B'], aTarget, model, assoc);
+    expect(zfCoaxB.coupledToDatum).toBe(true);
+    expect(Math.abs(vDot(zfCoaxB.axis, aaBPrimary.axis))).toBeCloseTo(1.0, 6);
+    const relB = vSub(zfCoaxB.origin, aaBPrimary.origin);
+    const perpToB = vSub(relB, vScale(aaBPrimary.axis, vDot(relB, aaBPrimary.axis)));
     expect(vNorm(perpToB)).toBeLessThan(1e-5);
 
-    // Deformed target axis A005 stays strictly within ⌀0.030 around moving axis B
+    // Deformed target axis A005 stays strictly within ⌀0.030 around primary axis B
     const zRadVis = 0.5 * 0.03 * VIS;
     for (let k = 0; k <= 12; k++) {
       const s = aTarget.axialMin + (k / 12) * (aTarget.axialMax - aTarget.axialMin);
       const pt = evaluateDeformedAxisPoint(aTarget, s, model, tols, FREE_STATE, VIS, assoc, datums).point;
-      const rel = vSub(pt, zfCoax.origin);
-      const perp = vSub(rel, vScale(zfCoax.axis, vDot(rel, zfCoax.axis)));
+      const rel = vSub(pt, zfCoaxB.origin);
+      const perp = vSub(rel, vScale(zfCoaxB.axis, vDot(rel, zfCoaxB.axis)));
       expect(vNorm(perp)).toBeLessThan(zRadVis);
     }
+
+    // 2) ◎ ⌀0.030 | A | B constrains B as SECONDARY strictly perpendicular to primary plane A!
+    const zfCoaxAB = resolveToleranceZoneFrame('coaxiality', ['A', 'B'], aTarget, model, assoc);
+    expect(zfCoaxAB.coupledToDatum).toBe(true);
+    expect(Math.abs(vDot(zfCoaxAB.axis, aaBGlobal.axis))).toBeCloseTo(1.0, 6);
+    expect(Math.abs(vDot(zfCoaxAB.axis, apA.normal))).toBeCloseTo(1.0, 6);
   });
 
   it('Scenario 5: Hierarchical ISO 5459 3-2-1 DRF (A|B|C) produces 3/2/1 orthogonal contacts and drives moving Position zone ⌖ ⌀0.050 A|B|C', () => {
@@ -1836,6 +1857,551 @@ describe('Full Tolerance Zone Utilization (~100%) & Exact Cone Zone Containment'
     }
   });
 });
+
+describe('DIN EN ISO 5459 Per-Specification Datum Reference Frames (Independent DRF per Tolerance)', () => {
+  const VIS = 120;
+  const FREE_STATE: DeformState = {
+    ...DEFAULT_DEFORM,
+    enabled: true,
+    strength: 1.0,
+    ampScale: VIS,
+    generalDevMm: 0.08,
+    wave: 0.9,
+    tilt: 0.8,
+    axisBend: 0.85,
+  };
+
+  it('Solves independent [B] (primary) vs [A|B] (secondary B ⊥ A) vs [B|A] (axis primary, A ⊥ B) on Aufnahmestift', () => {
+    const model = createAufnahmestiftModel();
+    const datums: DatumMap = { A: 'F001', B: 'A002', C: null };
+    const aTarget = model.features.find((f) => f.id === 'A003')!;
+    const tols: ToleranceSpec[] = [
+      { id: 'T1', targetId: 'F004', type: 'perpendicularity', valueMm: 0.02, datums: ['A'], active: true },
+      { id: 'T2', targetId: 'A003', type: 'coaxiality', valueMm: 0.025, datums: ['B'], active: true },
+      { id: 'T3', targetId: 'A003', type: 'position', valueMm: 0.03, datums: ['A', 'B'], active: true },
+      { id: 'T4', targetId: 'F005', type: 'angularity', valueMm: 0.04, datums: ['B', 'A'], active: true },
+    ];
+
+    const assoc = computeAllAssociatedDatums(model, datums, tols, FREE_STATE, VIS);
+    const drfAB = assoc.bySequence?.['A|B'];
+    const drfB = assoc.bySequence?.['B'];
+    const drfBA = assoc.bySequence?.['B|A'];
+    expect(drfAB).toBeDefined();
+    expect(drfB).toBeDefined();
+    expect(drfBA).toBeDefined();
+
+    // 1. In [A|B], B is SECONDARY strictly perpendicular to primary plane A
+    const apA_in_AB = drfAB!.planesByLabel.A!;
+    const aaB_in_AB = drfAB!.axesByLabel.B!;
+    expect(Math.abs(vDot(aaB_in_AB.axis, apA_in_AB.normal))).toBeCloseTo(1.0, 6);
+
+    // 2. In [B], B is PRIMARY — unconstrained by A, so its axis differs genuinely from B ⊥ A!
+    const aaB_in_B = drfB!.axesByLabel.B!;
+    expect(drfB!.planes.length).toBe(0);
+    expect(Math.abs(vDot(aaB_in_B.axis, aaB_in_AB.axis))).toBeLessThan(0.9999);
+
+    // 3. resolveToleranceZoneFrame routes ['B'] -> primary B and ['A','B'] -> secondary B ⊥ A!
+    const zfB = resolveToleranceZoneFrame('coaxiality', ['B'], aTarget, model, assoc);
+    const zfAB = resolveToleranceZoneFrame('position', ['A', 'B'], aTarget, model, assoc);
+    expect(Math.abs(vDot(zfB.axis, aaB_in_B.axis))).toBeCloseTo(1.0, 6);
+    expect(Math.abs(vDot(zfAB.axis, aaB_in_AB.axis))).toBeCloseTo(1.0, 6);
+    expect(Math.abs(vDot(zfB.axis, zfAB.axis))).toBeLessThan(0.9999);
+
+    // 4. In reversed [B|A], B is PRIMARY axis and A (perpendicular end-face) has 1 contact strictly ⊥ B!
+    const aaB_in_BA = drfBA!.axesByLabel.B!;
+    const apA_in_BA = drfBA!.planesByLabel.A!;
+    expect(aaB_in_BA).toBeDefined();
+    expect(apA_in_BA).toBeDefined();
+    expect(Math.abs(vDot(aaB_in_BA.axis, aaB_in_B.axis))).toBeCloseTo(1.0, 6);
+    expect(Math.abs(vDot(apA_in_BA.normal, aaB_in_BA.axis))).toBeCloseTo(1.0, 6);
+    expect(apA_in_BA.contactPoints.length).toBe(1);
+  });
+
+  it('Swaps 3-2-1 datum contact hierarchy cleanly between [A|B|C], [B|A|C], and [C] on the exact same physical block', () => {
+    const makeQuadPlane = (
+      id: string,
+      origin: [number, number, number],
+      normal: [number, number, number],
+      e1: [number, number, number],
+      e2: [number, number, number],
+      hx: number,
+      hy: number,
+    ): CadFeature => {
+      const corners = [
+        vAdd(origin, vAdd(vScale(e1, -hx), vScale(e2, -hy))),
+        vAdd(origin, vAdd(vScale(e1, hx), vScale(e2, -hy))),
+        vAdd(origin, vAdd(vScale(e1, hx), vScale(e2, hy))),
+        vAdd(origin, vAdd(vScale(e1, -hx), vScale(e2, hy))),
+      ];
+      const xs = corners.map((c) => c[0]);
+      const ys = corners.map((c) => c[1]);
+      const zs = corners.map((c) => c[2]);
+      const raw: CadFeature = {
+        id,
+        name: `${id} – Ebene`,
+        partName: 'Block',
+        type: 'plane',
+        derived: false,
+        parentId: null,
+        selectable: true,
+        origin,
+        axis: normal,
+        radius: Math.hypot(hx, hy),
+        length: 0,
+        halfAngleDeg: null,
+        isInternal: false,
+        area: 4 * hx * hy,
+        bbox: [Math.min(...xs), Math.min(...ys), Math.min(...zs), Math.max(...xs), Math.max(...ys), Math.max(...zs)],
+        axialMin: 0,
+        axialMax: 0,
+        mesh: {
+          positions: new Float32Array([...corners[0], ...corners[1], ...corners[2], ...corners[3]]),
+          normals: new Float32Array([...normal, ...normal, ...normal, ...normal]),
+          indices: new Uint32Array([0, 1, 2, 0, 2, 3]),
+        },
+      };
+      subdivideFeatureMesh(raw);
+      return raw;
+    };
+
+    const pA = makeQuadPlane('F001', [0, 0, 0], [0, 0, -1], [1, 0, 0], [0, 1, 0], 40, 30);
+    const pB = makeQuadPlane('F002', [0, -30, 10], [0, -1, 0], [1, 0, 0], [0, 0, 1], 40, 10);
+    const pC = makeQuadPlane('F003', [-40, 0, 10], [-1, 0, 0], [0, 1, 0], [0, 0, 1], 30, 10);
+    const pTop = makeQuadPlane('F004', [0, 0, 20], [0, 0, 1], [1, 0, 0], [0, 1, 0], 40, 30);
+    const block: CadModel = {
+      id: 'block_perspec_321',
+      name: 'Block 3-2-1 Per-Spec',
+      source: 'builtin',
+      partNames: ['Block'],
+      features: [pA, pB, pC, pTop],
+      bbox: [-40, -30, 0, 40, 30, 20],
+      center: [0, 0, 10],
+      diag: 102,
+    };
+
+    const datums: DatumMap = { A: 'F001', B: 'F002', C: 'F003' };
+    const tols: ToleranceSpec[] = [
+      { id: 'T1', targetId: 'F004', type: 'position', valueMm: 0.05, datums: ['A', 'B', 'C'], active: true },
+      { id: 'T2', targetId: 'F004', type: 'position', valueMm: 0.05, datums: ['B', 'A', 'C'], active: true },
+      { id: 'T3', targetId: 'F004', type: 'perpendicularity', valueMm: 0.04, datums: ['C'], active: true },
+    ];
+
+    const assoc = computeAllAssociatedDatums(block, datums, tols, FREE_STATE, VIS);
+    const drfABC = assoc.bySequence?.['A|B|C']!;
+    const drfBAC = assoc.bySequence?.['B|A|C']!;
+    const drfC = assoc.bySequence?.['C']!;
+
+    // [A|B|C] -> A=3, B=2, C=1
+    expect(drfABC.planesByLabel.A!.contactPoints.length).toBe(3);
+    expect(drfABC.planesByLabel.B!.contactPoints.length).toBe(2);
+    expect(drfABC.planesByLabel.C!.contactPoints.length).toBe(1);
+    expect(Math.abs(vDot(drfABC.planesByLabel.A!.normal, drfABC.planesByLabel.B!.normal))).toBeLessThan(1e-6);
+    expect(Math.abs(vDot(drfABC.planesByLabel.A!.normal, drfABC.planesByLabel.C!.normal))).toBeLessThan(1e-6);
+    expect(Math.abs(vDot(drfABC.planesByLabel.B!.normal, drfABC.planesByLabel.C!.normal))).toBeLessThan(1e-6);
+
+    // [B|A|C] -> B=3 (primary!), A=2 (secondary ⊥ B!), C=1 (tertiary ⊥ B & A!)
+    expect(drfBAC.planesByLabel.B!.contactPoints.length).toBe(3);
+    expect(drfBAC.planesByLabel.A!.contactPoints.length).toBe(2);
+    expect(drfBAC.planesByLabel.C!.contactPoints.length).toBe(1);
+    expect(Math.abs(vDot(drfBAC.planesByLabel.B!.normal, drfBAC.planesByLabel.A!.normal))).toBeLessThan(1e-6);
+    expect(Math.abs(vDot(drfBAC.planesByLabel.B!.normal, drfBAC.planesByLabel.C!.normal))).toBeLessThan(1e-6);
+    expect(Math.abs(vDot(drfBAC.planesByLabel.A!.normal, drfBAC.planesByLabel.C!.normal))).toBeLessThan(1e-6);
+    // Reversed primary plane changes orientation genuinely!
+    expect(vNorm(vSub(drfABC.planesByLabel.A!.normal, drfBAC.planesByLabel.A!.normal))).toBeGreaterThan(1e-4);
+
+    // [C] alone -> C=3 (primary!), A and B not part of this DRF!
+    expect(drfC.planes.length).toBe(1);
+    expect(drfC.planesByLabel.C!.contactPoints.length).toBe(3);
+    expect(drfC.planesByLabel.A).toBeUndefined();
+  });
+});
+
+describe('DIN EN ISO 14405-1 Linear Size Tolerances — Local Two-Point Size (LP)', () => {
+  const buildSphereFeature = (id: string, radius: number): CadFeature => {
+    const rings = 14;
+    const segs = 28;
+    const pos: number[] = [];
+    const nrm: number[] = [];
+    const idx: number[] = [];
+    for (let j = 0; j <= rings; j++) {
+      const phi = -Math.PI / 2 + (j / rings) * Math.PI;
+      const cp = Math.cos(phi);
+      const sp = Math.sin(phi);
+      for (let i = 0; i < segs; i++) {
+        const th = (i / segs) * Math.PI * 2;
+        const nx = cp * Math.cos(th);
+        const ny = cp * Math.sin(th);
+        const nz = sp;
+        pos.push(radius * nx, radius * ny, radius * nz);
+        nrm.push(nx, ny, nz);
+      }
+    }
+    for (let j = 0; j < rings; j++) {
+      for (let i = 0; i < segs; i++) {
+        const iNext = (i + 1) % segs;
+        const a = j * segs + i;
+        const b = j * segs + iNext;
+        const c = (j + 1) * segs + i;
+        const d = (j + 1) * segs + iNext;
+        idx.push(a, b, d, a, d, c);
+      }
+    }
+    return {
+      id,
+      name: `${id} – Kugel (S⌀${radius * 2})`,
+      partName: 'Kugelteil',
+      type: 'sphere',
+      derived: false,
+      parentId: null,
+      selectable: true,
+      origin: [0, 0, 0],
+      axis: [0, 0, 1],
+      radius,
+      length: 0,
+      halfAngleDeg: null,
+      isInternal: false,
+      area: 4 * Math.PI * radius * radius,
+      bbox: [-radius, -radius, -radius, radius, radius, radius],
+      axialMin: -radius,
+      axialMax: radius,
+      mesh: {
+        positions: new Float32Array(pos),
+        normals: new Float32Array(nrm),
+        indices: new Uint32Array(idx),
+      },
+    };
+  };
+
+  it('Detects eligible ISO 14405-1 Features of Size (cylinder, axis->cylinder, sphere, opposite parallel planes) and rejects cones', () => {
+    const cylModel = createSimpleCylinderModel();
+    const candCyl = detectSizeFeatureCandidate('F001', cylModel);
+    expect(candCyl.eligible).toBe(true);
+    expect(candCyl.kind).toBe('cylinder_diameter');
+    expect(candCyl.nominalMm).toBeCloseTo(20, 2);
+
+    // Selecting derived centerline A001 maps seamlessly to parent cylinder F001
+    const candAxis = detectSizeFeatureCandidate('A001', cylModel);
+    expect(candAxis.eligible).toBe(true);
+    expect(candAxis.targetId).toBe('F001');
+    expect(candAxis.kind).toBe('cylinder_diameter');
+
+    // Opposite parallel planes F002 <-> F003 (40 mm height)
+    const partners = findOppositeParallelPlanes(cylModel.features.find((f) => f.id === 'F002')!, cylModel);
+    expect(partners.length).toBe(1);
+    expect(partners[0].partnerId).toBe('F003');
+    expect(partners[0].nominalMm).toBeCloseTo(40, 2);
+    expect(partners[0].isInternal).toBe(false);
+
+    // Cone is NOT a linear Feature of Size per ISO 14405-1
+    const stift = createAufnahmestiftModel();
+    const candCone = detectSizeFeatureCandidate('F005', stift);
+    expect(candCone.eligible).toBe(false);
+    expect(candCone.reason).toMatch(/Kegel/i);
+  });
+
+  it('Measures cylinder diameter (LP) strictly inside symmetric & asymmetric fits (H7 / g6) with full utilization and ampScale invariance', () => {
+    const model = createSimpleCylinderModel();
+    const cyl = model.features.find((f) => f.id === 'F001')!;
+    const specs: SizeToleranceSpec[] = [
+      { id: 'S1', targetId: 'F001', kind: 'cylinder_diameter', operator: 'LP', nominalMm: 20, upperDevMm: 0.05, lowerDevMm: -0.05, active: true },
+      { id: 'S2', targetId: 'F001', kind: 'cylinder_diameter', operator: 'LP', nominalMm: 20, upperDevMm: 0.021, lowerDevMm: 0, active: true },
+      { id: 'S3', targetId: 'F001', kind: 'cylinder_diameter', operator: 'LP', nominalMm: 20, upperDevMm: -0.007, lowerDevMm: -0.02, active: true },
+    ];
+
+    expect(formatSizeSpecLabel(specs[0])).toBe('⌀20,00 ±0,050 (LP)');
+    expect(formatSizeSpecLabel(specs[1])).toContain('⌀20,00');
+    expect(formatSizeSpecLabel(specs[1])).toContain('(LP)');
+
+    for (const spec of specs) {
+      for (const phase of [0.05, 0.22, 0.5, 0.78, 0.95]) {
+        const st: DeformState = { ...DEFAULT_DEFORM, enabled: true, playing: true, phase, strength: 1.0 };
+        const def50 = deformFaceMesh(cyl, model, [], st, 50, null, undefined, [spec]);
+        const def85 = deformFaceMesh(cyl, model, [], st, 85, null, undefined, [spec]);
+        const def180 = deformFaceMesh(cyl, model, [], st, 180, null, undefined, [spec]);
+
+        const m50 = measureTwoPointSize(
+          spec,
+          model,
+          new Map([[cyl.id, def50.positions]]),
+          new Map([[cyl.id, def50.effectiveVisualScale ?? 50]]),
+          50,
+        )!;
+        const m85 = measureTwoPointSize(
+          spec,
+          model,
+          new Map([[cyl.id, def85.positions]]),
+          new Map([[cyl.id, def85.effectiveVisualScale ?? 85]]),
+          85,
+        )!;
+        const m180 = measureTwoPointSize(
+          spec,
+          model,
+          new Map([[cyl.id, def180.positions]]),
+          new Map([[cyl.id, def180.effectiveVisualScale ?? 180]]),
+          180,
+        )!;
+
+        expect(m50).not.toBeNull();
+        expect(m50.inTolerance).toBe(true);
+        expect(m85.inTolerance).toBe(true);
+        expect(m180.inTolerance).toBe(true);
+        expect(m50.minSizeMm).toBeGreaterThanOrEqual(spec.nominalMm + spec.lowerDevMm - 2e-4);
+        expect(m50.maxSizeMm).toBeLessThanOrEqual(spec.nominalMm + spec.upperDevMm + 2e-4);
+        // Full utilization across the two-point size band!
+        expect(m50.utilizationRatio).toBeGreaterThan(0.85);
+        // Differential LP formula stays invariant to visual ampScale (< 0.5 µm across 50x..85x, < 1.5 µm even at extreme 180x)!
+        expect(Math.abs(m50.minSizeMm - m85.minSizeMm)).toBeLessThan(6e-4);
+        expect(Math.abs(m50.maxSizeMm - m85.maxSizeMm)).toBeLessThan(6e-4);
+        expect(Math.abs(m50.minSizeMm - m180.minSizeMm)).toBeLessThan(1.5e-3);
+        expect(Math.abs(m50.maxSizeMm - m180.maxSizeMm)).toBeLessThan(1.5e-3);
+      }
+    }
+  });
+
+  it('Satisfies combined Cylindricity (⌭ 0.020) + Cylinder LP Size (⌀20 ±0.050) simultaneously', () => {
+    const model = createSimpleCylinderModel();
+    const cyl = model.features.find((f) => f.id === 'F001')!;
+    const tols: ToleranceSpec[] = [
+      { id: 'T1', targetId: 'F001', type: 'cylindricity', valueMm: 0.02, datums: [], active: true },
+    ];
+    const sizeSpec: SizeToleranceSpec = {
+      id: 'S1',
+      targetId: 'F001',
+      kind: 'cylinder_diameter',
+      operator: 'LP',
+      nominalMm: 20,
+      upperDevMm: 0.05,
+      lowerDevMm: -0.05,
+      active: true,
+    };
+
+    for (const phase of [0.1, 0.35, 0.65, 0.9]) {
+      const st: DeformState = { ...DEFAULT_DEFORM, enabled: true, playing: true, phase, strength: 1.0 };
+      const def = deformFaceMesh(cyl, model, tols, st, 85, null, undefined, [sizeSpec]);
+      // Form variation around floating mean radius stays strictly inside ⌭ 0.020 (half-zone 0.010)
+      expect(def.maxNormalDispMm).toBeLessThan(0.01 + 1e-4);
+      // Local two-point size stays strictly inside [19.950, 20.050]
+      const meas = measureTwoPointSize(
+        sizeSpec,
+        model,
+        new Map([[cyl.id, def.positions]]),
+        new Map([[cyl.id, def.effectiveVisualScale ?? 85]]),
+        85,
+      )!;
+      expect(meas.inTolerance).toBe(true);
+      expect(meas.minSizeMm).toBeGreaterThanOrEqual(19.95 - 2e-4);
+      expect(meas.maxSizeMm).toBeLessThanOrEqual(20.05 + 2e-4);
+    }
+  });
+
+  it('Measures opposite parallel planes (40 ±0.050 LP) standalone AND combined with Flatness + Parallelism strictly in tolerance', () => {
+    const model = createSimpleCylinderModel();
+    const fTop = model.features.find((f) => f.id === 'F002')!;
+    const fBot = model.features.find((f) => f.id === 'F003')!;
+    const sizeSpec: SizeToleranceSpec = {
+      id: 'S1',
+      targetId: 'F002',
+      secondaryTargetId: 'F003',
+      kind: 'parallel_planes',
+      operator: 'LP',
+      nominalMm: 40,
+      upperDevMm: 0.05,
+      lowerDevMm: -0.05,
+      active: true,
+    };
+
+    // Case A: Standalone opposite parallel planes LP
+    for (const phase of [0.08, 0.32, 0.62, 0.88]) {
+      const st: DeformState = { ...DEFAULT_DEFORM, enabled: true, playing: true, phase, strength: 1.0 };
+      const dTop = deformFaceMesh(fTop, model, [], st, 85, null, undefined, [sizeSpec]);
+      const dBot = deformFaceMesh(fBot, model, [], st, 85, null, undefined, [sizeSpec]);
+      const meas = measureTwoPointSize(
+        sizeSpec,
+        model,
+        new Map([
+          [fTop.id, dTop.positions],
+          [fBot.id, dBot.positions],
+        ]),
+        new Map([
+          [fTop.id, dTop.effectiveVisualScale ?? 85],
+          [fBot.id, dBot.effectiveVisualScale ?? 85],
+        ]),
+        85,
+      )!;
+      expect(meas.inTolerance).toBe(true);
+      expect(meas.minSizeMm).toBeGreaterThanOrEqual(39.95 - 2e-4);
+      expect(meas.maxSizeMm).toBeLessThanOrEqual(40.05 + 2e-4);
+      expect(meas.utilizationRatio).toBeGreaterThan(0.7);
+    }
+
+    // Case B: Combined with F003 (Datum A, Flatness 0.015) + F002 (Parallelism 0.030 A)
+    const datums: DatumMap = { A: 'F003', B: null, C: null };
+    const tols: ToleranceSpec[] = [
+      { id: 'T1', targetId: 'F003', type: 'flatness', valueMm: 0.015, datums: [], active: true },
+      { id: 'T2', targetId: 'F002', type: 'parallelism', valueMm: 0.03, datums: ['A'], active: true },
+    ];
+    for (const phase of [0.1, 0.35, 0.65, 0.9]) {
+      const st: DeformState = { ...DEFAULT_DEFORM, enabled: true, playing: true, phase, strength: 1.0 };
+      const assoc = computeAllAssociatedDatums(model, datums, tols, st, 85, undefined, [sizeSpec]);
+      const dTop = deformFaceMesh(fTop, model, tols, st, 85, assoc, datums, [sizeSpec]);
+      const dBot = deformFaceMesh(fBot, model, tols, st, 85, assoc, datums, [sizeSpec]);
+      const meas = measureTwoPointSize(
+        sizeSpec,
+        model,
+        new Map([
+          [fTop.id, dTop.positions],
+          [fBot.id, dBot.positions],
+        ]),
+        new Map([
+          [fTop.id, dTop.effectiveVisualScale ?? 85],
+          [fBot.id, dBot.effectiveVisualScale ?? 85],
+        ]),
+        85,
+      )!;
+      expect(meas.inTolerance).toBe(true);
+      expect(meas.minSizeMm).toBeGreaterThanOrEqual(39.95 - 3e-4);
+      expect(meas.maxSizeMm).toBeLessThanOrEqual(40.05 + 3e-4);
+    }
+  });
+
+  it('Measures sphere diameter (S⌀16 ±0.030 LP) strictly inside limits and round-trips sizeTolerances in projectStore', () => {
+    const sph = buildSphereFeature('F001', 8);
+    const sphModel: CadModel = {
+      id: 'sph_lp_test',
+      name: 'Kugel LP',
+      source: 'builtin',
+      partNames: ['Kugelteil'],
+      features: [sph],
+      bbox: [-8, -8, -8, 8, 8, 8],
+      center: [0, 0, 0],
+      diag: 28,
+    };
+    const cand = detectSizeFeatureCandidate('F001', sphModel);
+    expect(cand.eligible).toBe(true);
+    expect(cand.kind).toBe('sphere_diameter');
+    expect(cand.nominalMm).toBeCloseTo(16, 2);
+
+    const spec: SizeToleranceSpec = {
+      id: 'S1',
+      targetId: 'F001',
+      kind: 'sphere_diameter',
+      operator: 'LP',
+      nominalMm: 16,
+      upperDevMm: 0.03,
+      lowerDevMm: -0.03,
+      active: true,
+    };
+    const st: DeformState = { ...DEFAULT_DEFORM, enabled: true, playing: true, phase: 0.42, strength: 1.0 };
+    const def = deformFaceMesh(sph, sphModel, [], st, 85, null, undefined, [spec]);
+    const meas = measureTwoPointSize(
+      spec,
+      sphModel,
+      new Map([[sph.id, def.positions]]),
+      new Map([[sph.id, def.effectiveVisualScale ?? 85]]),
+      85,
+    )!;
+    expect(meas.inTolerance).toBe(true);
+    expect(meas.minSizeMm).toBeGreaterThanOrEqual(15.97 - 2e-4);
+    expect(meas.maxSizeMm).toBeLessThanOrEqual(16.03 + 2e-4);
+    expect(meas.utilizationRatio).toBeGreaterThan(0.85);
+
+    // Project persistence round-trip + legacy backwards compatibility
+    const proj: SavedProject = {
+      id: createProjectId(),
+      name: 'LP Persistenz Test',
+      sourceFileName: 'kugel.step',
+      createdAt: 1000,
+      updatedAt: 2000,
+      model: sphModel,
+      datums: { A: null, B: null, C: null },
+      tolerances: [],
+      sizeTolerances: [spec],
+      assemblyMates: [],
+      assemblyClosing: null,
+      assemblyView: { partModes: {}, colorByPart: true, explodeFactor: 0, showMates: true },
+      functionalLimitMm: 0.1,
+      deform: { ampScale: 85 },
+    };
+    const cloned = cloneProjectRecord(proj, 'Kopie');
+    expect(cloned.sizeTolerances).toHaveLength(1);
+    expect(cloned.sizeTolerances![0].operator).toBe('LP');
+    const restored = deserializeProjectFromJson(serializeProjectToJson(proj));
+    expect(restored.sizeTolerances).toHaveLength(1);
+    expect(restored.sizeTolerances![0].upperDevMm).toBeCloseTo(0.03, 5);
+
+    // Legacy project JSON without `sizeTolerances` deserializes cleanly to []
+    const legacyObj = JSON.parse(serializeProjectToJson(proj));
+    delete legacyObj.project.sizeTolerances;
+    const restoredLegacy = deserializeProjectFromJson(JSON.stringify(legacyObj));
+    expect(restoredLegacy.sizeTolerances).toEqual([]);
+  });
+
+  it('Measures cylinder and parallel-plane (LP) accurately on real OpenCascade-WASM einfacher_zylinder.step with zero chord bias', async () => {
+    const buf = new Uint8Array(readFileSync(resolve(SAMPLE_DIR, 'einfacher_zylinder.step')));
+    const model = await loadStepBuffer(buf, 'einfacher_zylinder.step');
+    const cyl = model.features.find((f) => f.type === 'cylinder')!;
+    const planes = model.features.filter((f) => f.type === 'plane');
+    expect(cyl).toBeDefined();
+    expect(planes.length).toBeGreaterThanOrEqual(2);
+
+    const cylSpec: SizeToleranceSpec = {
+      id: 'S1',
+      targetId: cyl.id,
+      kind: 'cylinder_diameter',
+      operator: 'LP',
+      nominalMm: (cyl.radius ?? 10) * 2,
+      upperDevMm: 0.04,
+      lowerDevMm: -0.04,
+      active: true,
+    };
+    const st: DeformState = { ...DEFAULT_DEFORM, enabled: true, playing: true, phase: 0.35, strength: 1.0 };
+    const defCyl = deformFaceMesh(cyl, model, [], st, 85, null, undefined, [cylSpec]);
+    const measCyl = measureTwoPointSize(
+      cylSpec,
+      model,
+      new Map([[cyl.id, defCyl.positions]]),
+      new Map([[cyl.id, defCyl.effectiveVisualScale ?? 85]]),
+      85,
+    )!;
+    expect(measCyl).not.toBeNull();
+    expect(measCyl.inTolerance).toBe(true);
+    expect(measCyl.utilizationRatio).toBeGreaterThan(0.85);
+
+    // Opposite parallel planes on real STEP
+    const partners = findOppositeParallelPlanes(planes[0], model);
+    expect(partners.length).toBeGreaterThanOrEqual(1);
+    const p2 = model.features.find((f) => f.id === partners[0].partnerId)!;
+    const plSpec: SizeToleranceSpec = {
+      id: 'S2',
+      targetId: planes[0].id,
+      secondaryTargetId: p2.id,
+      kind: 'parallel_planes',
+      operator: 'LP',
+      nominalMm: partners[0].nominalMm,
+      upperDevMm: 0.05,
+      lowerDevMm: -0.05,
+      active: true,
+    };
+    const d1 = deformFaceMesh(planes[0], model, [], st, 85, null, undefined, [plSpec]);
+    const d2 = deformFaceMesh(p2, model, [], st, 85, null, undefined, [plSpec]);
+    const measPl = measureTwoPointSize(
+      plSpec,
+      model,
+      new Map([
+        [planes[0].id, d1.positions],
+        [p2.id, d2.positions],
+      ]),
+      new Map([
+        [planes[0].id, d1.effectiveVisualScale ?? 85],
+        [p2.id, d2.effectiveVisualScale ?? 85],
+      ]),
+      85,
+    )!;
+    expect(measPl).not.toBeNull();
+    expect(measPl.inTolerance).toBe(true);
+  });
+});
+
 
 
 

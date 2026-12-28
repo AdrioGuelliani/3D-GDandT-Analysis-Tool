@@ -7,6 +7,7 @@ import {
   type DatumAssociationMap,
   type DatumMap,
   type DeformState,
+  type SizeToleranceSpec,
   type ToleranceSpec,
 } from '../gdt/types';
 
@@ -20,6 +21,7 @@ export interface SavedProject {
   datums: DatumMap;
   datumAssociations?: DatumAssociationMap;
   tolerances: ToleranceSpec[];
+  sizeTolerances?: SizeToleranceSpec[];
   assemblyMates: AssemblyMate[];
   assemblyClosing: AssemblyClosingSpec | null;
   assemblyView: AssemblyViewState;
@@ -163,6 +165,7 @@ export function cloneProjectRecord(source: SavedProject, newName: string): Saved
       ...(source.datumAssociations ?? {}),
     },
     tolerances: source.tolerances.map((t) => ({ ...t, datums: [...t.datums] })),
+    sizeTolerances: (source.sizeTolerances ?? []).map((s) => ({ ...s })),
     assemblyMates: source.assemblyMates.map((m) => ({ ...m })),
     assemblyClosing: source.assemblyClosing ? { ...source.assemblyClosing } : null,
     assemblyView: {
@@ -277,6 +280,7 @@ export function deserializeProjectFromJson(jsonText: string): SavedProject {
     datums: raw.datums ?? { A: null, B: null, C: null },
     datumAssociations: sanitizeDatumAssociations(raw.datumAssociations),
     tolerances: Array.isArray(raw.tolerances) ? raw.tolerances : [],
+    sizeTolerances: Array.isArray(raw.sizeTolerances) ? raw.sizeTolerances : [],
     assemblyMates: Array.isArray(raw.assemblyMates) ? raw.assemblyMates : [],
     assemblyClosing: raw.assemblyClosing ?? null,
     assemblyView: raw.assemblyView ?? {

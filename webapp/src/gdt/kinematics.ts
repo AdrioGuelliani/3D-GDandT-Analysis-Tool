@@ -23,6 +23,7 @@ import {
   type DatumLabel,
   type DatumMap,
   type DeformState,
+  type SizeToleranceSpec,
   type ToleranceSpec,
   type ToleranceType,
   type ToleranceZoneFrame,
@@ -80,6 +81,10 @@ export interface DeformedFaceResult {
   floatingAxis?: Vec3;
   /** Actual visual displacement scale applied (equals visualScale for toleranced faces; safely capped for free faces at extreme ampScale). */
   effectiveVisualScale?: number;
+  /** Mean radial shift in mm induced by an active ISO 14405-1 cylinder/sphere size tolerance (LP). */
+  meanRadiusShiftMm?: number;
+  /** Mean normal shift in mm induced by an active ISO 14405-1 parallel-plane size tolerance (LP). */
+  meanNormalShiftMm?: number;
 }
 
 /** Exact analytical cone taper geometry derived from nominal mesh vertices via linear least-squares regression. */
@@ -271,6 +276,31 @@ export function getDeformDrive(state: DeformState): DeformDrive {
   };
 }
 
+/** Find the active ISO 14405-1 linear size specification governing a given feature (if any). */
+export function findActiveSizeSpecForFeature(
+  feat: CadFeature,
+  sizeTolerances?: SizeToleranceSpec[],
+): SizeToleranceSpec | null {
+  if (!sizeTolerances || sizeTolerances.length === 0) return null;
+  for (const s of sizeTolerances) {
+    if (!s.active) continue;
+    if (s.kind === 'cylinder_diameter' && feat.type === 'cylinder' && s.targetId === feat.id) {
+      return s;
+    }
+    if (s.kind === 'sphere_diameter' && feat.type === 'sphere' && s.targetId === feat.id) {
+      return s;
+    }
+    if (
+      s.kind === 'parallel_planes'
+      && feat.type === 'plane'
+      && (s.targetId === feat.id || s.secondaryTargetId === feat.id)
+    ) {
+      return s;
+    }
+  }
+  return null;
+}
+
 /** Gather effective physical tolerance bounds (in real mm) governing a feature's deformation. */
 export function getFeatureLimits(
   feat: CadFeature,
@@ -278,6 +308,7 @@ export function getFeatureLimits(
   tolerances: ToleranceSpec[],
   state?: DeformState,
   datums?: DatumMap,
+  sizeTolerances?: SizeToleranceSpec[],
 ): FeatureLimits {
   const freeMm = Math.max(0, state?.generalDevMm ?? DEFAULT_GENERAL_DEV_MM);
   const active = tolerances.filter((t) => t.active);
@@ -291,6 +322,7 @@ export function getFeatureLimits(
 
   const isPrimaryDatum = !!(datums?.A && relatedIds.has(datums.A));
   const mine = active.filter((t) => relatedIds.has(t.targetId));
+  const sizeSpec = findActiveSizeSpecForFeature(feat, sizeTolerances);
 
   let formExplicit = 0;
   let straightnessExplicit = 0;
@@ -323,14 +355,15 @@ export function getFeatureLimits(
   const hasLocTol = locExplicit > 0;
   const hasExplicitTol = hasFormTol || hasOriTol || hasLocTol;
 
-  // 1. Untoleranced feature: moves freely within general manufacturing deviation (Allgemeinabweichung)
+  // 1. Untoleranced GD&T feature: moves freely within general manufacturing deviation (or size tolerance LP if present!)
   if (!hasExplicitTol) {
-    const hasAny = feat.selectable && freeMm > 1e-6;
+    const hasSize = !!sizeSpec && sizeSpec.upperDevMm > sizeSpec.lowerDevMm;
+    const hasAny = feat.selectable && (freeMm > 1e-6 || hasSize);
     return {
-      formMm: hasAny ? freeMm * 0.55 : 0,
-      oriMm: hasAny ? freeMm : 0,
-      axisMm: hasAny ? freeMm * 0.9 : 0,
-      locMm: hasAny ? freeMm * 0.6 : 0,
+      formMm: freeMm > 1e-6 ? freeMm * 0.55 : 0,
+      oriMm: freeMm > 1e-6 ? freeMm : 0,
+      axisMm: freeMm > 1e-6 ? freeMm * 0.9 : 0,
+      locMm: freeMm > 1e-6 ? freeMm * 0.6 : 0,
       freeMm,
       hasExplicitTol: false,
       hasFormTol: false,
@@ -446,6 +479,22 @@ function rawAsymmetricCylinderWave(theta: number, tau: number, seed: number, pha
   return lobe2 + lobe3 + lobe1 + asymTaper;
 }
 
+/** Even-harmonic + axisymmetric cylinder wave (invariant under θ → θ+π -> directly drives 2-point size LP!). */
+function rawEvenCylinderSizeWave(theta: number, tau: number, seed: number, phase: number): number {
+  const ph = phase * 0.6 + seed * 1.3;
+  const ovality = 0.46 * Math.cos(2 * theta + 0.65 * tau + ph);
+  const taperBarrel = 0.38 * (tau - 0.34 * (tau * tau - 0.33) + 0.22 * Math.sin(2.3 * tau + 0.4) * Math.cos(2 * theta - 0.6));
+  return ovality + taperBarrel;
+}
+
+/** Odd-harmonic cylinder wave (negates under θ → θ+π -> cancels out in 2-point size LP, showing Gleichdick / ISO 8015!). */
+function rawOddCylinderFormWave(theta: number, tau: number, seed: number, phase: number): number {
+  const ph = phase * 0.55 + seed * 1.1;
+  const lobe3 = 0.62 * Math.sin(3 * theta - 0.95 * tau + 1.05 + ph);
+  const lobe1 = 0.38 * Math.cos(theta + 1.35 * tau - 0.4);
+  return lobe3 + lobe1;
+}
+
 function featureSeed(id: string): number {
   let h = 0;
   for (let i = 0; i < id.length; i++) h = (h * 31 + id.charCodeAt(i)) % 997;
@@ -458,7 +507,8 @@ function alignSign(vec: Vec3, ref: Vec3): Vec3 {
 
 /**
  * Build the exact live rigid 3D frame transform (rotation + translation) defined by a sequence of
- * associated ISO 5459 datums (`A`, `B`, `C`) in `assocCtx`.
+ * associated ISO 5459 datums (e.g. `['A']`, `['B']`, `['A','B']`, `['B','A']`, `['A','B','C']`) in `assocCtx`.
+ * Automatically resolves the specification-specific DRF from `assocCtx.bySequence[datumLabels.join('|')]`!
  */
 export function buildDrfRigidTransform(
   datumLabels: DatumLabel[],
@@ -478,6 +528,10 @@ export function buildDrfRigidTransform(
   };
   if (!assocCtx || datumLabels.length === 0) return identity;
 
+  // ISO 5459: every tolerance builds its own DRF in its specified datum order!
+  const seqKey = datumLabels.join('|');
+  const specCtx = assocCtx.bySequence?.[seqKey] ?? assocCtx;
+
   interface ResolvedDatumEntry {
     label: DatumLabel;
     kind: 'plane' | 'axis';
@@ -489,7 +543,7 @@ export function buildDrfRigidTransform(
 
   const entries: ResolvedDatumEntry[] = [];
   for (const lbl of datumLabels) {
-    const ap = assocCtx.planesByLabel[lbl];
+    const ap = specCtx.planesByLabel[lbl];
     if (ap) {
       const df = model.features.find((f) => f.id === ap.featId);
       if (df) {
@@ -504,7 +558,7 @@ export function buildDrfRigidTransform(
         continue;
       }
     }
-    const aa = assocCtx.axesByLabel[lbl];
+    const aa = specCtx.axesByLabel[lbl];
     if (aa) {
       const df = model.features.find((f) => f.id === aa.featId);
       const cyl =
@@ -925,6 +979,7 @@ export function deformFaceMesh(
   visualScale = 1.0,
   assocCtx?: AssocDrfContext | null,
   datums?: DatumMap,
+  sizeTolerances?: SizeToleranceSpec[],
 ): DeformedFaceResult {
   const src = feat.mesh?.positions;
   if (!src || !state.enabled) {
@@ -938,7 +993,8 @@ export function deformFaceMesh(
     };
   }
 
-  const lim = getFeatureLimits(feat, model, tolerances, state, datums);
+  const lim = getFeatureLimits(feat, model, tolerances, state, datums, sizeTolerances);
+  const sizeSpec = findActiveSizeSpecForFeature(feat, sizeTolerances);
   if (!lim.hasAny) {
     return {
       positions: new Float32Array(src),
@@ -1012,10 +1068,78 @@ export function deformFaceMesh(
     const tSpan = Math.max(1e-6, tMax - tMin);
     const tMid = 0.5 * (tMin + tMax);
 
-    // Special ISO 8015 case: Form-only (Flatness) on a non-datum plane!
-    // The flat surface may still tilt freely as a rigid flat plane, while its waviness is clamped to `formMm`
-    // and its floating flatness zone tilts synchronously with `frameNormal`!
-    if (lim.governingKind === 'form' && !lim.isPrimaryDatum && lim.oriMm > 1e-6) {
+    // Optional ISO 14405-1 (LP) opposite parallel-plane size tolerance coupling
+    const planeSizeSpec = sizeSpec?.kind === 'parallel_planes' ? sizeSpec : null;
+    let meanNormalShiftMm = 0;
+    let sizeOverrideGovTol: number | null = null;
+    let sizeHardHalfCap: number | null = null;
+    let sizeUtil = 0;
+
+    if (planeSizeSpec && planeSizeSpec.upperDevMm > planeSizeSpec.lowerDevMm) {
+      const partnerId =
+        planeSizeSpec.targetId === feat.id ? planeSizeSpec.secondaryTargetId : planeSizeSpec.targetId;
+      const partner = partnerId ? model.features.find((f) => f.id === partnerId) : undefined;
+      const signedSep = partner ? vDot(vSub(feat.origin, partner.origin), n0) : 1;
+      const dirSign = signedSep >= 0 ? 1 : -1;
+      const midDevMm = 0.5 * (planeSizeSpec.lowerDevMm + planeSizeSpec.upperDevMm);
+      const halfBandMm = 0.5 * (planeSizeSpec.upperDevMm - planeSizeSpec.lowerDevMm);
+
+      const selfIsDatum = !!(
+        datums && (datums.A === feat.id || datums.B === feat.id || datums.C === feat.id)
+      );
+      const partnerIsDatum = !!(
+        partner && datums && (datums.A === partner.id || datums.B === partner.id || datums.C === partner.id)
+      );
+      const isAnchorPlane =
+        (selfIsDatum && !partnerIsDatum)
+        || (selfIsDatum === partnerIsDatum && feat.id === planeSizeSpec.secondaryTargetId);
+
+      const partnerLim = partner ? getFeatureLimits(partner, model, tolerances, state, datums) : null;
+
+      if (isAnchorPlane) {
+        meanNormalShiftMm = 0;
+        if (!lim.hasExplicitTol) {
+          sizeOverrideGovTol = 2 * 0.22 * halfBandMm;
+        } else {
+          const curTol = lim.governingKind === 'form' ? lim.formMm : lim.oriMm > 0 ? lim.oriMm : lim.formMm;
+          if (0.5 * curTol > 0.8 * halfBandMm) {
+            sizeHardHalfCap = 0.8 * halfBandMm * FULL_AXIS_UTIL * sStrength;
+          }
+        }
+      } else {
+        let anchorHalfMm = 0.22 * halfBandMm * FULL_AXIS_UTIL * sStrength;
+        if (partnerLim?.hasExplicitTol) {
+          const pTol =
+            partnerLim.governingKind === 'form'
+              ? partnerLim.formMm
+              : partnerLim.oriMm > 0
+                ? partnerLim.oriMm
+                : partnerLim.formMm;
+          anchorHalfMm = Math.min(0.8 * halfBandMm * FULL_AXIS_UTIL * sStrength, 0.5 * pTol * FULL_ZONE_UTIL * sStrength);
+        }
+        const remHalfMm = Math.max(0, halfBandMm * FULL_AXIS_UTIL * sStrength - anchorHalfMm);
+
+        if (!lim.hasExplicitTol) {
+          meanNormalShiftMm = dirSign * midDevMm * sStrength;
+          sizeOverrideGovTol = sStrength > 1e-6 ? (2 * remHalfMm) / (FULL_ZONE_UTIL * sStrength) : 0;
+          sizeUtil = halfBandMm > 1e-9 ? (remHalfMm + anchorHalfMm) / halfBandMm : 0;
+        } else {
+          const curTol = lim.governingKind === 'form' ? lim.formMm : lim.oriMm > 0 ? lim.oriMm : lim.formMm;
+          const curHalf = 0.5 * curTol * FULL_ZONE_UTIL * sStrength;
+          if (curHalf > remHalfMm) {
+            sizeHardHalfCap = remHalfMm;
+            meanNormalShiftMm = dirSign * midDevMm * sStrength;
+          } else {
+            const breathHalf = Math.max(0, remHalfMm - curHalf);
+            meanNormalShiftMm = dirSign * (midDevMm * sStrength + Math.sin(drive.phaseAngle + 0.6) * breathHalf);
+          }
+          sizeUtil = halfBandMm > 1e-9 ? Math.min(0.995, (Math.abs(meanNormalShiftMm - dirSign * midDevMm * sStrength) + curHalf + anchorHalfMm) / halfBandMm) : 0;
+        }
+      }
+    }
+
+    // Special ISO 8015 case: Form-only (Flatness) on a non-datum plane (disabled when coupled to parallel_planes LP size so local distance stays bounded!)
+    if (lim.governingKind === 'form' && !lim.isPrimaryDatum && !planeSizeSpec && lim.oriMm > 1e-6) {
       const tiltMag = Math.min(1, Math.hypot(drive.tiltX, drive.tiltY));
       const maxFormOnlyTiltVis = Math.min(R * 0.08, model.diag * 0.022);
       const freeTiltHalfVis = Math.min(0.5 * lim.oriMm * 0.9 * tiltMag * visualScale, maxFormOnlyTiltVis);
@@ -1033,13 +1157,23 @@ export function deformFaceMesh(
 
     // Physical budgets in real mm — symmetrically centered to touch BOTH ±t/2 planes at 100% strength!
     const isFormOnly = lim.governingKind === 'form';
-    const govTol = isFormOnly ? lim.formMm : lim.oriMm > 0 ? lim.oriMm : lim.formMm;
+    const govTol =
+      sizeOverrideGovTol !== null
+        ? sizeOverrideGovTol
+        : isFormOnly
+          ? lim.formMm
+          : lim.oriMm > 0
+            ? lim.oriMm
+            : lim.formMm;
     const govHalf = 0.5 * govTol;
-    const targetHalf = govHalf * FULL_ZONE_UTIL * sStrength;
+    let targetHalf = govHalf * FULL_ZONE_UTIL * sStrength;
+    if (sizeHardHalfCap !== null && targetHalf > sizeHardHalfCap) {
+      targetHalf = sizeHardHalfCap;
+    }
 
     const waveSign = drive.waveAmp < 0 ? -1 : 1;
     const wWeight = Math.abs(state.playing ? drive.waveAmp : state.wave);
-    const tWeight = !isFormOnly && lim.oriMm > 0
+    const tWeight = !isFormOnly && (lim.oriMm > 0 || sizeOverrideGovTol !== null)
       ? (state.playing ? Math.hypot(drive.tiltX, drive.tiltY) : Math.abs(state.tilt))
       : 0;
 
@@ -1064,7 +1198,10 @@ export function deformFaceMesh(
       } else if (lim.hasFormTol && lim.formMm < govTol - 1e-9) {
         // Orientation/Location plane WITH explicit tighter Flatness refinement:
         // Bound wave strictly to explicit flatness, then solve exact tilt amplitude so combined span touches ±targetHalf!
-        const formHalfCap = 0.5 * lim.formMm * FULL_ZONE_UTIL * sStrength * (state.playing ? 1 : Math.min(1, wWeight / 0.5));
+        const formHalfCap = Math.min(
+          targetHalf,
+          0.5 * lim.formMm * FULL_ZONE_UTIL * sStrength * (state.playing ? 1 : Math.min(1, wWeight / 0.5)),
+        );
         const evalHalfSpan = (alpha: number): { half: number; mid: number } => {
           let lo = Infinity;
           let hi = -Infinity;
@@ -1124,20 +1261,34 @@ export function deformFaceMesh(
     const hardCap = govHalf * 0.998;
     const safety = maxAbs > hardCap && maxAbs > 1e-9 ? hardCap / maxAbs : 1.0;
 
-    // For untoleranced free faces only, cap visual displacement relative to face size & model diag
-    // so thin plates/bushings stay coherent while still visibly waving & tilting
+    // Shared visual scale: for parallel_planes (LP), both faces share an identical visual cap so two-point measurement is exact!
     let effVisScale = visualScale;
-    if (!lim.hasExplicitTol && maxAbs * safety > 1e-9) {
+    if (planeSizeSpec) {
+      const maxSizeMag = Math.max(Math.abs(planeSizeSpec.upperDevMm), Math.abs(planeSizeSpec.lowerDevMm), 1e-6);
+      const maxVisSpan = Math.max(0.5, 0.35 * planeSizeSpec.nominalMm);
+      if (maxSizeMag * visualScale > maxVisSpan) {
+        effVisScale = maxVisSpan / maxSizeMag;
+      }
+    } else if (!lim.hasExplicitTol && maxAbs * safety > 1e-9) {
       const maxFreeVis = Math.min(R * 0.13, model.diag * 0.032);
       if (maxAbs * safety * visualScale > maxFreeVis) {
         effVisScale = maxFreeVis / (maxAbs * safety);
       }
     }
 
+    if (Math.abs(meanNormalShiftMm) > 1e-9) {
+      frameOrigin = vAdd(frameOrigin, vScale(frameNormal, meanNormalShiftMm * effVisScale));
+    }
+
     const needRotate = frameNormal[0] !== n0[0] || frameNormal[1] !== n0[1] || frameNormal[2] !== n0[2];
+    const originMoved =
+      frameOrigin[0] !== feat.origin[0]
+      || frameOrigin[1] !== feat.origin[1]
+      || frameOrigin[2] !== feat.origin[2];
+
     for (let i = 0; i < nVerts; i++) {
       const dScaled = dispMm[i] * safety * effVisScale;
-      if (needRotate || frameOrigin !== feat.origin) {
+      if (needRotate || originMoved) {
         const rotRel = rotateFn([relXs[i], relYs[i], relZs[i]]);
         out[i * 3] = frameOrigin[0] + rotRel[0] + frameNormal[0] * dScaled;
         out[i * 3 + 1] = frameOrigin[1] + rotRel[1] + frameNormal[1] * dScaled;
@@ -1151,16 +1302,18 @@ export function deformFaceMesh(
 
     const finalMaxAbs = maxAbs * safety;
     const finalSpan = (dMax - dMin) * safety;
+    const gdtUtil = lim.hasExplicitTol && govHalf > 1e-9 ? finalMaxAbs / govHalf : 0;
     return {
       positions: out,
       maxNormalDispMm: finalMaxAbs,
       maxFormSpanMm: finalSpan,
       maxRadialDispMm: 0,
-      utilizationRatio: lim.hasExplicitTol && govHalf > 1e-9 ? finalMaxAbs / govHalf : 0,
-      isFreeDeform: !lim.hasExplicitTol,
+      utilizationRatio: Math.max(gdtUtil, sizeUtil),
+      isFreeDeform: !lim.hasExplicitTol && !planeSizeSpec,
       floatingOrigin: [...frameOrigin],
       floatingAxis: [...frameNormal],
       effectiveVisualScale: effVisScale,
+      meanNormalShiftMm,
     };
   }
 
@@ -1458,6 +1611,10 @@ export function deformFaceMesh(
         || (model.features.some((f) => f.type === 'axis' && f.parentId === feat.id && f.id === t.targetId)),
     );
     const isPureCylindricity = lim.governingKind === 'form' && explicitCylTol > 0 && !hasStraightnessOrAxisTol;
+    const cylSizeSpec =
+      sizeSpec?.kind === 'cylinder_diameter' && sizeSpec.upperDevMm > sizeSpec.lowerDevMm
+        ? sizeSpec
+        : null;
 
     // Prepare axis deformation profile ONCE (coupled to DRF if orientation/location tolerance active!)
     const axisProf = prepareAxisProfile(feat, model, tolerances, state, visualScale, assocCtx, datums);
@@ -1470,6 +1627,8 @@ export function deformFaceMesh(
     const rotFn: (v: Vec3) => Vec3 = zoneFrame ? zoneFrame.rotateDir : (v: Vec3): Vec3 => [v[0], v[1], v[2]];
 
     const rawRad = new Float64Array(nVerts);
+    const rawEven = new Float64Array(nVerts);
+    const rawOdd = new Float64Array(nVerts);
     const sVals = new Float64Array(nVerts);
     const radUnitX = new Float64Array(nVerts);
     const radUnitY = new Float64Array(nVerts);
@@ -1479,6 +1638,10 @@ export function deformFaceMesh(
     const baseZs = new Float64Array(nVerts);
     let rMin = Infinity;
     let rMax = -Infinity;
+    let eMin = Infinity;
+    let eMax = -Infinity;
+    let oMin = Infinity;
+    let oMax = -Infinity;
 
     for (let i = 0; i < nVerts; i++) {
       const p: Vec3 = [src[i * 3], src[i * 3 + 1], src[i * 3 + 2]];
@@ -1489,10 +1652,22 @@ export function deformFaceMesh(
       const v = vDot(rel0, e2_0);
       const theta = Math.atan2(v, u);
       const tau = ((s - axMin) / len) * 2 - 1;
-      const rw = rawAsymmetricCylinderWave(theta, tau, seed, drive.phaseAngle);
-      rawRad[i] = rw;
-      if (rw < rMin) rMin = rw;
-      if (rw > rMax) rMax = rw;
+
+      if (cylSizeSpec) {
+        const ev = rawEvenCylinderSizeWave(theta, tau, seed, drive.phaseAngle);
+        const od = rawOddCylinderFormWave(theta, tau, seed, drive.phaseAngle);
+        rawEven[i] = ev;
+        rawOdd[i] = od;
+        if (ev < eMin) eMin = ev;
+        if (ev > eMax) eMax = ev;
+        if (od < oMin) oMin = od;
+        if (od > oMax) oMax = od;
+      } else {
+        const rw = rawAsymmetricCylinderWave(theta, tau, seed, drive.phaseAngle);
+        rawRad[i] = rw;
+        if (rw < rMin) rMin = rw;
+        if (rw > rMax) rMax = rw;
+      }
 
       const relMid = vSub(p, nomMid);
       const rotRel = zoneFrame ? rotFn(relMid) : relMid;
@@ -1509,41 +1684,122 @@ export function deformFaceMesh(
 
     const rSpan = Math.max(1e-6, rMax - rMin);
     const rMid = 0.5 * (rMin + rMax);
+    const eSpan = Math.max(1e-6, eMax - eMin);
+    const eMid = 0.5 * (eMin + eMax);
+    const oSpan = Math.max(1e-6, oMax - oMin);
+    const oMid = 0.5 * (oMin + oMax);
 
-    // Radial cylindricity/form zone half-width
     const waveSign = drive.waveAmp < 0 ? -1 : 1;
     const wWeight = Math.abs(state.playing ? drive.waveAmp : state.wave);
     const manualWaveFactor = state.playing ? 1 : Math.min(1, wWeight / 0.5);
     const radialTol = explicitCylTol > 0 ? explicitCylTol : lim.formMm > 0 ? lim.formMm : lim.oriMm * 0.45;
-    const radialHalfBudget =
-      wWeight > 1e-6
-        ? 0.5 * radialTol * (explicitCylTol > 0 ? FULL_AXIS_UTIL : 0.85) * sStrength * manualWaveFactor
-        : 0;
-
-    // Cap free visual radial lobing for untoleranced cylinders so high ampScale stays realistic
-    let radVisScale = visualScale;
     const cylR = Math.max(1, feat.radius ?? 8);
-    if (!lim.hasExplicitTol && radialHalfBudget > 1e-9) {
-      const maxRadVis = Math.min(cylR * 0.065, model.diag * 0.018);
-      if (radialHalfBudget * visualScale > maxRadVis) {
-        radVisScale = maxRadVis / radialHalfBudget;
+
+    const drMmArr = new Float64Array(nVerts);
+    let meanRadiusShiftMm = 0;
+    let maxRadErr = 0;
+    let maxFormDevFromMean = 0;
+    let sizeUtil = 0;
+
+    if (cylSizeSpec) {
+      // ISO 14405-1 (LP) Local Two-Point Diameter:
+      // Even harmonics directly drive d_LP(s,θ) = d_nom + 2*meanRad + 2*dr_even(s,θ) across [d_min, d_max],
+      // while odd harmonics (3-lobe Gleichdick) cancel in two-point measurement (ISO 8015 Independence!).
+      const midDevMm = 0.5 * (cylSizeSpec.lowerDevMm + cylSizeSpec.upperDevMm);
+      const halfBandMm = 0.5 * (cylSizeSpec.upperDevMm - cylSizeSpec.lowerDevMm);
+      const lpDrive = state.playing ? 1 : Math.min(1, Math.max(wWeight, 0.5) / 0.5);
+      const lpHalfRadTarget = 0.5 * halfBandMm * FULL_AXIS_UTIL * sStrength * lpDrive;
+
+      if (explicitCylTol > 0) {
+        // Co-active ⌭ Cylindricity + (LP) Size:
+        // Keep radial form within ±(explicitCylTol/2) around floating mean radius R_cur,
+        // while R_cur breathes smoothly across the remaining (LP) size tolerance band!
+        const cylHalf = 0.5 * explicitCylTol * FULL_AXIS_UTIL * sStrength * manualWaveFactor;
+        const evenAmp = Math.min(lpHalfRadTarget, cylHalf * 0.72);
+        const rawForm = new Float64Array(nVerts);
+        let fMin = Infinity;
+        let fMax = -Infinity;
+        for (let i = 0; i < nVerts; i++) {
+          const en = waveSign * ((rawEven[i] - eMid) / (0.5 * eSpan));
+          const on = waveSign * ((rawOdd[i] - oMid) / (0.5 * oSpan));
+          const v = en * evenAmp + on * (cylHalf * 0.45);
+          rawForm[i] = v;
+          if (v < fMin) fMin = v;
+          if (v > fMax) fMax = v;
+        }
+        const fHalf = Math.max(1e-9, 0.5 * (fMax - fMin));
+        const fMid = 0.5 * (fMax + fMin);
+        const fScale = fHalf > cylHalf ? cylHalf / fHalf : 1.0;
+
+        const actualEvenHalfDiam = 2 * evenAmp * fScale;
+        const breathHalfDiam = Math.max(0, halfBandMm * FULL_AXIS_UTIL * sStrength - actualEvenHalfDiam);
+        meanRadiusShiftMm = 0.5 * (midDevMm * sStrength + Math.sin(drive.phaseAngle + seed * 0.5) * breathHalfDiam);
+
+        for (let i = 0; i < nVerts; i++) {
+          const fDev = (rawForm[i] - fMid) * fScale;
+          const dr = meanRadiusShiftMm + fDev;
+          drMmArr[i] = dr;
+          if (Math.abs(dr) > maxRadErr) maxRadErr = Math.abs(dr);
+          if (Math.abs(fDev) > maxFormDevFromMean) maxFormDevFromMean = Math.abs(fDev);
+        }
+        sizeUtil =
+          halfBandMm > 1e-9
+            ? Math.min(0.996, (Math.abs(2 * meanRadiusShiftMm - midDevMm * sStrength) + actualEvenHalfDiam) / halfBandMm)
+            : 0;
+      } else {
+        // Standalone (LP) Size (or paired with axis orientation/location):
+        // Touch BOTH d_min and d_max simultaneously across cross-sections!
+        meanRadiusShiftMm = 0.5 * midDevMm * sStrength;
+        const oddAmp = 0.14 * halfBandMm * sStrength * manualWaveFactor;
+        for (let i = 0; i < nVerts; i++) {
+          const en = waveSign * ((rawEven[i] - eMid) / (0.5 * eSpan));
+          const on = waveSign * ((rawOdd[i] - oMid) / (0.5 * oSpan));
+          const dr = meanRadiusShiftMm + en * lpHalfRadTarget + on * oddAmp;
+          drMmArr[i] = dr;
+          if (Math.abs(dr) > maxRadErr) maxRadErr = Math.abs(dr);
+          if (Math.abs(dr - meanRadiusShiftMm) > maxFormDevFromMean) {
+            maxFormDevFromMean = Math.abs(dr - meanRadiusShiftMm);
+          }
+        }
+        sizeUtil = halfBandMm > 1e-9 ? Math.min(0.996, (2 * lpHalfRadTarget) / halfBandMm) : 0;
       }
-    } else if (explicitCylTol > 0 && radialHalfBudget > 1e-9) {
-      // Never let inner radius collapse below ThreeViewport's 0.4 floor on extreme ampScale
-      const maxCylRadVis = Math.max(0.2, cylR - 0.42);
-      if (radialHalfBudget * visualScale > maxCylRadVis) {
-        radVisScale = maxCylRadVis / radialHalfBudget;
+    } else {
+      const radialHalfBudget =
+        wWeight > 1e-6
+          ? 0.5 * radialTol * (explicitCylTol > 0 ? FULL_AXIS_UTIL : 0.85) * sStrength * manualWaveFactor
+          : 0;
+      for (let i = 0; i < nVerts; i++) {
+        const rn = waveSign * ((rawRad[i] - rMid) / (0.5 * rSpan)); // exact [-1, +1]
+        const dr = rn * radialHalfBudget;
+        drMmArr[i] = dr;
+        if (Math.abs(dr) > maxRadErr) maxRadErr = Math.abs(dr);
+        if (Math.abs(dr) > maxFormDevFromMean) maxFormDevFromMean = Math.abs(dr);
       }
     }
 
-    let maxRadErr = 0;
-    let maxUtil = 0;
+    // Visual scale guard: never collapse a cylinder wall across its center axis
+    let radVisScale = visualScale;
+    if (cylSizeSpec && maxRadErr > 1e-9) {
+      const maxSizeRadVis = Math.max(0.25, cylR * 0.45);
+      if (maxRadErr * visualScale > maxSizeRadVis) {
+        radVisScale = maxSizeRadVis / maxRadErr;
+      }
+    } else if (!lim.hasExplicitTol && maxRadErr > 1e-9) {
+      const maxRadVis = Math.min(cylR * 0.065, model.diag * 0.018);
+      if (maxRadErr * visualScale > maxRadVis) {
+        radVisScale = maxRadVis / maxRadErr;
+      }
+    } else if (explicitCylTol > 0 && maxRadErr > 1e-9) {
+      const maxCylRadVis = Math.max(0.2, cylR - 0.42);
+      if (maxRadErr * visualScale > maxCylRadVis) {
+        radVisScale = maxCylRadVis / maxRadErr;
+      }
+    }
 
+    let maxUtil = sizeUtil;
     for (let i = 0; i < nVerts; i++) {
       const s = sVals[i];
-      const rn = waveSign * ((rawRad[i] - rMid) / (0.5 * rSpan)); // exact [-1, +1]
-      const drMm = rn * radialHalfBudget;
-      if (Math.abs(drMm) > maxRadErr) maxRadErr = Math.abs(drMm);
+      const drMm = drMmArr[i];
 
       // For pure cylindricity (⌭), keep centerline fixed to floating axis so every vertex stays strictly
       // inside [R - t/2, R + t/2] and touches BOTH coaxial cylindricity shells!
@@ -1558,8 +1814,8 @@ export function deformFaceMesh(
       }
 
       if (lim.hasExplicitTol && explicitCylTol > 0) {
-        maxUtil = Math.max(maxUtil, Math.abs(drMm) / (0.5 * explicitCylTol));
-      } else if (lim.hasExplicitTol && !hasStraightnessOrAxisTol && radialTol > 1e-9) {
+        maxUtil = Math.max(maxUtil, Math.abs(drMm - meanRadiusShiftMm) / (0.5 * explicitCylTol));
+      } else if (lim.hasExplicitTol && !hasStraightnessOrAxisTol && !cylSizeSpec && radialTol > 1e-9) {
         maxUtil = Math.max(maxUtil, Math.abs(drMm) / (0.5 * radialTol));
       }
 
@@ -1583,14 +1839,15 @@ export function deformFaceMesh(
 
     return {
       positions: out,
-      maxNormalDispMm: maxRadErr,
-      maxFormSpanMm: maxRadErr * 2,
+      maxNormalDispMm: maxFormDevFromMean,
+      maxFormSpanMm: maxFormDevFromMean * 2,
       maxRadialDispMm: maxRadErr,
-      utilizationRatio: lim.hasExplicitTol ? Math.min(0.999, maxUtil) : 0,
-      isFreeDeform: !lim.hasExplicitTol,
+      utilizationRatio: lim.hasExplicitTol || cylSizeSpec ? Math.min(0.999, maxUtil) : 0,
+      isFreeDeform: !lim.hasExplicitTol && !cylSizeSpec,
       floatingOrigin: floatMid,
       floatingAxis: floatAxis,
-      effectiveVisualScale: isPureCylindricity ? radVisScale : axisProf.visualDispScale,
+      effectiveVisualScale: cylSizeSpec || isPureCylindricity ? radVisScale : axisProf.visualDispScale,
+      meanRadiusShiftMm,
     };
   }
 
@@ -1601,6 +1858,10 @@ export function deformFaceMesh(
         ? resolveToleranceZoneFrame(lim.governingKind, lim.governingRefDatums, feat, model, assocCtx)
         : null;
     const frameOrigin = zoneFrame ? zoneFrame.origin : feat.origin;
+    const sphSizeSpec =
+      sizeSpec?.kind === 'sphere_diameter' && sizeSpec.upperDevMm > sizeSpec.lowerDevMm
+        ? sizeSpec
+        : null;
 
     const govTol = lim.locMm > 0 ? lim.locMm : lim.oriMm > 0 ? lim.oriMm : lim.formMm;
     const govHalf = 0.5 * govTol;
@@ -1619,7 +1880,12 @@ export function deformFaceMesh(
       ruZ[i] = ru[2];
       const theta = Math.atan2(ru[1], ru[0]);
       const phiLat = Math.asin(Math.max(-1, Math.min(1, ru[2])));
-      const rw = rawAsymmetricCylinderWave(theta, phiLat, seed, drive.phaseAngle);
+      // Antipodally symmetric wave when (LP) sphere size is active so d_LP(u) = d_nom + 2*dr(u)
+      const rw = sphSizeSpec
+        ? 0.5 *
+          (rawAsymmetricCylinderWave(theta, phiLat, seed, drive.phaseAngle) +
+            rawAsymmetricCylinderWave(theta + Math.PI, -phiLat, seed, drive.phaseAngle))
+        : rawAsymmetricCylinderWave(theta, phiLat, seed, drive.phaseAngle);
       rawRad[i] = rw;
       if (rw < rMin) rMin = rw;
       if (rw > rMax) rMax = rw;
@@ -1634,50 +1900,81 @@ export function deformFaceMesh(
       : 0;
     const shiftDir = vUnit([drive.tiltX || 0.7, drive.tiltY || 0.5, 0.35 * drive.bendX]);
 
-    const rawDx = new Float64Array(nVerts);
-    const rawDy = new Float64Array(nVerts);
-    const rawDz = new Float64Array(nVerts);
-    let rawMaxDisp = 0;
-
-    for (let i = 0; i < nVerts; i++) {
-      const rn = waveSign * ((rawRad[i] - rMid) / (0.5 * rSpan));
-      const formWeight = 0.38 * wWeight;
-      const shiftWeight = 0.72 * tWeight;
-      const dx = shiftDir[0] * shiftWeight + ruX[i] * rn * formWeight;
-      const dy = shiftDir[1] * shiftWeight + ruY[i] * rn * formWeight;
-      const dz = shiftDir[2] * shiftWeight + ruZ[i] * rn * formWeight;
-      rawDx[i] = dx;
-      rawDy[i] = dy;
-      rawDz[i] = dz;
-      const mag = Math.hypot(dx, dy, dz);
-      if (mag > rawMaxDisp) rawMaxDisp = mag;
-    }
-
-    const manualFactor = state.playing ? 1 : Math.min(1, Math.max(wWeight, tWeight) / 0.35);
-    const targetDispMm = rawMaxDisp > 1e-6 ? govHalf * FULL_AXIS_UTIL * sStrength * manualFactor : 0;
-    const dispScaleMm = rawMaxDisp > 1e-6 ? targetDispMm / rawMaxDisp : 0;
-
     let effVisScale = visualScale;
-    if (!lim.hasExplicitTol && govHalf > 1e-9) {
-      const maxSphVis = Math.max(1, (feat.radius ?? 6) * 0.14);
-      if (govHalf * visualScale > maxSphVis) effVisScale = maxSphVis / govHalf;
-    } else if (lim.hasExplicitTol && govHalf > 1e-9) {
-      // Match ThreeViewport's sphere zone radius clamp `(feat.radius ?? 8) * 0.85`
-      const maxSphZoneVis = Math.max(0.25, (feat.radius ?? 8) * 0.85);
-      if (govHalf * visualScale > maxSphZoneVis) effVisScale = maxSphZoneVis / govHalf;
-    }
-
     let maxDisp = 0;
+    let meanRadiusShiftMm = 0;
+    let sphUtil = 0;
     const originShift = vSub(frameOrigin, feat.origin);
-    for (let i = 0; i < nVerts; i++) {
-      const dxMm = rawDx[i] * dispScaleMm;
-      const dyMm = rawDy[i] * dispScaleMm;
-      const dzMm = rawDz[i] * dispScaleMm;
-      const mag = Math.hypot(dxMm, dyMm, dzMm);
-      if (mag > maxDisp) maxDisp = mag;
-      out[i * 3] = src[i * 3] + originShift[0] + dxMm * effVisScale;
-      out[i * 3 + 1] = src[i * 3 + 1] + originShift[1] + dyMm * effVisScale;
-      out[i * 3 + 2] = src[i * 3 + 2] + originShift[2] + dzMm * effVisScale;
+
+    if (sphSizeSpec) {
+      const midDevMm = 0.5 * (sphSizeSpec.lowerDevMm + sphSizeSpec.upperDevMm);
+      const halfBandMm = 0.5 * (sphSizeSpec.upperDevMm - sphSizeSpec.lowerDevMm);
+      meanRadiusShiftMm = 0.5 * midDevMm * sStrength;
+      const evenRadAmp = 0.5 * halfBandMm * FULL_AXIS_UTIL * sStrength;
+      const posShiftMm = lim.hasExplicitTol && govHalf > 1e-9 ? govHalf * FULL_AXIS_UTIL * sStrength : 0;
+      const maxRadAbs = Math.abs(meanRadiusShiftMm) + evenRadAmp;
+      const maxSphRadVis = Math.max(0.25, (feat.radius ?? 6) * 0.45);
+      if (maxRadAbs * visualScale > maxSphRadVis && maxRadAbs > 1e-9) {
+        effVisScale = maxSphRadVis / maxRadAbs;
+      }
+
+      for (let i = 0; i < nVerts; i++) {
+        const en = waveSign * ((rawRad[i] - rMid) / (0.5 * rSpan));
+        const drMm = meanRadiusShiftMm + en * evenRadAmp;
+        const dxMm = shiftDir[0] * posShiftMm + ruX[i] * drMm;
+        const dyMm = shiftDir[1] * posShiftMm + ruY[i] * drMm;
+        const dzMm = shiftDir[2] * posShiftMm + ruZ[i] * drMm;
+        const mag = Math.hypot(dxMm, dyMm, dzMm);
+        if (mag > maxDisp) maxDisp = mag;
+        out[i * 3] = src[i * 3] + originShift[0] + dxMm * effVisScale;
+        out[i * 3 + 1] = src[i * 3 + 1] + originShift[1] + dyMm * effVisScale;
+        out[i * 3 + 2] = src[i * 3 + 2] + originShift[2] + dzMm * effVisScale;
+      }
+      sphUtil = halfBandMm > 1e-9 ? Math.min(0.996, (2 * evenRadAmp) / halfBandMm) : 0;
+    } else {
+      const rawDx = new Float64Array(nVerts);
+      const rawDy = new Float64Array(nVerts);
+      const rawDz = new Float64Array(nVerts);
+      let rawMaxDisp = 0;
+
+      for (let i = 0; i < nVerts; i++) {
+        const rn = waveSign * ((rawRad[i] - rMid) / (0.5 * rSpan));
+        const formWeight = 0.38 * wWeight;
+        const shiftWeight = 0.72 * tWeight;
+        const dx = shiftDir[0] * shiftWeight + ruX[i] * rn * formWeight;
+        const dy = shiftDir[1] * shiftWeight + ruY[i] * rn * formWeight;
+        const dz = shiftDir[2] * shiftWeight + ruZ[i] * rn * formWeight;
+        rawDx[i] = dx;
+        rawDy[i] = dy;
+        rawDz[i] = dz;
+        const mag = Math.hypot(dx, dy, dz);
+        if (mag > rawMaxDisp) rawMaxDisp = mag;
+      }
+
+      const manualFactor = state.playing ? 1 : Math.min(1, Math.max(wWeight, tWeight) / 0.35);
+      const targetDispMm = rawMaxDisp > 1e-6 ? govHalf * FULL_AXIS_UTIL * sStrength * manualFactor : 0;
+      const dispScaleMm = rawMaxDisp > 1e-6 ? targetDispMm / rawMaxDisp : 0;
+
+      if (!lim.hasExplicitTol && govHalf > 1e-9) {
+        const maxSphVis = Math.max(1, (feat.radius ?? 6) * 0.14);
+        if (govHalf * visualScale > maxSphVis) effVisScale = maxSphVis / govHalf;
+      } else if (lim.hasExplicitTol && govHalf > 1e-9) {
+        // Match ThreeViewport's sphere zone radius clamp `(feat.radius ?? 8) * 0.85`
+        const maxSphZoneVis = Math.max(0.25, (feat.radius ?? 8) * 0.85);
+        if (govHalf * visualScale > maxSphZoneVis) effVisScale = maxSphZoneVis / govHalf;
+      }
+
+      for (let i = 0; i < nVerts; i++) {
+        const dxMm = rawDx[i] * dispScaleMm;
+        const dyMm = rawDy[i] * dispScaleMm;
+        const dzMm = rawDz[i] * dispScaleMm;
+        const mag = Math.hypot(dxMm, dyMm, dzMm);
+        if (mag > maxDisp) maxDisp = mag;
+        out[i * 3] = src[i * 3] + originShift[0] + dxMm * effVisScale;
+        out[i * 3 + 1] = src[i * 3 + 1] + originShift[1] + dyMm * effVisScale;
+        out[i * 3 + 2] = src[i * 3 + 2] + originShift[2] + dzMm * effVisScale;
+      }
+      sphUtil = lim.hasExplicitTol && govHalf > 1e-9 ? Math.min(0.999, maxDisp / govHalf) : 0;
     }
 
     return {
@@ -1685,11 +1982,12 @@ export function deformFaceMesh(
       maxNormalDispMm: maxDisp,
       maxFormSpanMm: maxDisp * 2,
       maxRadialDispMm: maxDisp,
-      utilizationRatio: lim.hasExplicitTol && govHalf > 1e-9 ? Math.min(0.999, maxDisp / govHalf) : 0,
-      isFreeDeform: !lim.hasExplicitTol,
+      utilizationRatio: sphUtil,
+      isFreeDeform: !lim.hasExplicitTol && !sphSizeSpec,
       floatingOrigin: [...frameOrigin],
       floatingAxis: [...feat.axis],
       effectiveVisualScale: effVisScale,
+      meanRadiusShiftMm,
     };
   }
 
@@ -2262,10 +2560,11 @@ export function computeAssociatedPlaneDatum(
     | { kind: 'secondary_perp'; primaryNormal: Vec3 }
     | { kind: 'tertiary_fixed'; fixedNormal: Vec3 },
   association: DatumAssociationType = DEFAULT_DATUM_ASSOCIATION,
+  sizeTolerances?: SizeToleranceSpec[],
 ): AssociatedPlaneDatum | null {
   if (feat.type !== 'plane' || !feat.mesh) return null;
 
-  const def = deformFaceMesh(feat, model, tolerances, state, visualScale, assocCtx, datums);
+  const def = deformFaceMesh(feat, model, tolerances, state, visualScale, assocCtx, datums, sizeTolerances);
   const physScale = Math.max(1e-6, def.effectiveVisualScale ?? visualScale);
   const pos = def.positions;
   const nVerts = pos.length / 3;
@@ -2832,6 +3131,7 @@ export function computeAssociatedAxisDatum(
   datums?: DatumMap,
   fixedAxisDir?: Vec3,
   association: DatumAssociationType = DEFAULT_DATUM_ASSOCIATION,
+  sizeTolerances?: SizeToleranceSpec[],
 ): AssociatedAxisDatum | null {
   const cyl =
     feat.type === 'axis' && feat.parentId
@@ -2888,7 +3188,7 @@ export function computeAssociatedAxisDatum(
         : vUnit(cyl.axis);
   }
 
-  const def = deformFaceMesh(cyl, model, tolerances, state, visualScale, assocCtx, datums);
+  const def = deformFaceMesh(cyl, model, tolerances, state, visualScale, assocCtx, datums, sizeTolerances);
   const physScale = Math.max(1e-6, def.effectiveVisualScale ?? visualScale);
   const pos = def.positions;
   const nVerts = pos.length / 3;
@@ -3062,17 +3362,21 @@ export function computeAssociatedAxisDatum(
 }
 
 /**
- * Hierarchically compute all assigned Associated Datums (A -> B -> C) per DIN EN ISO 5459.
- * Secondary & tertiary datums automatically obey orientation precedence from higher-ranking datums
- * while honoring each datum's chosen association criterion (`[CE]`, `[GE]`, or `[GM]`).
+ * Compute an associated DIN EN ISO 5459 Datum Reference Frame for an ARBITRARY specification datum sequence
+ * (e.g. `['B']`, `['A', 'B']`, `['B', 'A']`, `['A', 'B', 'C']`, `['C', 'B', 'A']`).
+ * The first label in `sequence` is always associated as Primary (unconstrained orientation),
+ * the second as Secondary (constrained strictly relative to Primary), and the third as Tertiary!
  */
-export function computeAllAssociatedDatums(
+export function computeAssociatedDrfForSequence(
+  sequence: DatumLabel[],
   model: CadModel,
   datums: DatumMap,
   tolerances: ToleranceSpec[],
   state: DeformState,
   visualScale = 1.0,
   datumAssociations?: Partial<DatumAssociationMap>,
+  physicalBaseCtx?: AssocDrfContext | null,
+  sizeTolerances?: SizeToleranceSpec[],
 ): AssocDrfContext {
   const ctx: AssocDrfContext = {
     planes: [],
@@ -3081,14 +3385,19 @@ export function computeAllAssociatedDatums(
     axesByLabel: {},
     datums: { ...datums },
     datumAssociations: datumAssociations ? { ...datumAssociations } : undefined,
+    sequence: [...sequence],
   };
 
-  for (const lbl of ['A', 'B', 'C'] as DatumLabel[]) {
+  const higherLabels: DatumLabel[] = [];
+
+  for (const lbl of sequence) {
     const fid = datums[lbl];
     if (!fid) continue;
     const feat = model.features.find((f) => f.id === fid);
     if (!feat) continue;
     const assocCriterion = datumAssociations?.[lbl] ?? DEFAULT_DATUM_ASSOCIATION;
+    // Use the workpiece's physical base context (if provided) so every specification inspects the EXACT SAME physical deformed part!
+    const deformCtx = physicalBaseCtx ?? ctx;
 
     if (feat.type === 'plane') {
       let constraint:
@@ -3096,25 +3405,36 @@ export function computeAllAssociatedDatums(
         | { kind: 'tertiary_fixed'; fixedNormal: Vec3 }
         | undefined;
 
-      const primPlane = lbl !== 'A' ? ctx.planesByLabel.A : undefined;
-      if (lbl === 'B' && primPlane) {
-        const featA = model.features.find((f) => f.id === primPlane.featId);
-        if (featA && Math.abs(vDot(vUnit(feat.axis), vUnit(featA.axis))) < 0.25) {
-          constraint = { kind: 'secondary_perp', primaryNormal: primPlane.normal };
+      if (higherLabels.length >= 2) {
+        const tf = buildDrfRigidTransform(higherLabels, model, ctx);
+        if (tf.coupled) {
+          constraint = { kind: 'tertiary_fixed', fixedNormal: tf.rotateDir(feat.axis) };
         }
-      } else if (lbl === 'C') {
-        const activeHigher: DatumLabel[] = [];
-        if (ctx.planesByLabel.A || ctx.axesByLabel.A) activeHigher.push('A');
-        if (ctx.planesByLabel.B || ctx.axesByLabel.B) activeHigher.push('B');
-        if (activeHigher.length >= 2) {
-          const tf = buildDrfRigidTransform(activeHigher, model, ctx);
-          if (tf.coupled) {
-            constraint = { kind: 'tertiary_fixed', fixedNormal: tf.rotateDir(feat.axis) };
+      } else if (higherLabels.length === 1) {
+        const pLbl = higherLabels[0];
+        const primPlane = ctx.planesByLabel[pLbl];
+        const primAxis = ctx.axesByLabel[pLbl];
+        if (primPlane) {
+          const featP = model.features.find((f) => f.id === primPlane.featId);
+          if (featP) {
+            const dot = Math.abs(vDot(vUnit(feat.axis), vUnit(featP.axis)));
+            if (dot < 0.25) {
+              constraint = { kind: 'secondary_perp', primaryNormal: primPlane.normal };
+            } else if (dot > 0.85) {
+              constraint = { kind: 'tertiary_fixed', fixedNormal: alignSign(primPlane.normal, feat.axis) };
+            }
           }
-        } else if (primPlane) {
-          const featA = model.features.find((f) => f.id === primPlane.featId);
-          if (featA && Math.abs(vDot(vUnit(feat.axis), vUnit(featA.axis))) < 0.25) {
-            constraint = { kind: 'secondary_perp', primaryNormal: primPlane.normal };
+        } else if (primAxis) {
+          const featP = model.features.find((f) => f.id === primAxis.featId);
+          if (featP) {
+            const dot = Math.abs(vDot(vUnit(feat.axis), vUnit(featP.axis)));
+            if (dot > 0.85) {
+              // End face nominally perpendicular to primary cylinder/cone axis -> normal locked parallel to primary axis (1 contact!)
+              constraint = { kind: 'tertiary_fixed', fixedNormal: alignSign(primAxis.axis, feat.axis) };
+            } else if (dot < 0.25) {
+              // Side plane nominally parallel to primary axis -> constrains rotation around primary axis (2 contacts!)
+              constraint = { kind: 'secondary_perp', primaryNormal: primAxis.axis };
+            }
           }
         }
       }
@@ -3126,14 +3446,16 @@ export function computeAllAssociatedDatums(
         tolerances,
         state,
         visualScale,
-        ctx,
+        deformCtx,
         datums,
         constraint,
         assocCriterion,
+        sizeTolerances,
       );
       if (ap) {
         ctx.planes.push(ap);
         ctx.planesByLabel[lbl] = ap;
+        higherLabels.push(lbl);
       }
     } else if (feat.type === 'cylinder' || feat.type === 'cone' || feat.type === 'axis') {
       const cyl =
@@ -3141,15 +3463,31 @@ export function computeAllAssociatedDatums(
           ? model.features.find((f) => f.id === feat.parentId) ?? feat
           : feat;
       let fixedAxisDir: Vec3 | undefined;
-      const primPlane = lbl !== 'A' ? ctx.planesByLabel.A : undefined;
-      if (primPlane) {
-        const featA = model.features.find((f) => f.id === primPlane.featId);
-        // ISO 5459: secondary/tertiary cylinder or cone datum nominally perpendicular to primary plane A
-        // has its associated axis strictly perpendicular to A's associated plane normal!
-        if (featA && Math.abs(vDot(vUnit(cyl.axis), vUnit(featA.axis))) > 0.85) {
-          fixedAxisDir = primPlane.normal;
+
+      if (higherLabels.length >= 2) {
+        const tf = buildDrfRigidTransform(higherLabels, model, ctx);
+        if (tf.coupled) {
+          fixedAxisDir = tf.rotateDir(cyl.axis);
+        }
+      } else if (higherLabels.length === 1) {
+        const pLbl = higherLabels[0];
+        const primPlane = ctx.planesByLabel[pLbl];
+        const primAxis = ctx.axesByLabel[pLbl];
+        if (primPlane) {
+          const featP = model.features.find((f) => f.id === primPlane.featId);
+          // ISO 5459: secondary/tertiary cylinder or cone datum nominally perpendicular to primary plane
+          // has its associated axis strictly perpendicular to the primary associated plane normal!
+          if (featP && Math.abs(vDot(vUnit(cyl.axis), vUnit(featP.axis))) > 0.85) {
+            fixedAxisDir = primPlane.normal;
+          }
+        } else if (primAxis) {
+          const featP = model.features.find((f) => f.id === primAxis.featId);
+          if (featP && Math.abs(vDot(vUnit(cyl.axis), vUnit(featP.axis))) > 0.85) {
+            fixedAxisDir = primAxis.axis;
+          }
         }
       }
+
       const aa = computeAssociatedAxisDatum(
         lbl,
         feat,
@@ -3157,17 +3495,86 @@ export function computeAllAssociatedDatums(
         tolerances,
         state,
         visualScale,
-        ctx,
+        deformCtx,
         datums,
         fixedAxisDir,
         assocCriterion,
+        sizeTolerances,
       );
       if (aa) {
         ctx.axes.push(aa);
         ctx.axesByLabel[lbl] = aa;
+        higherLabels.push(lbl);
       }
     }
   }
 
   return ctx;
+}
+
+/**
+ * Compute all DIN EN ISO 5459 Associated Datum Systems:
+ * - Builds the global overview hierarchy (`A -> B -> C`) for the physical workpiece AND
+ * - Solves an independent, specification-specific DRF (`ctx.bySequence[seq.join('|')]`) for EVERY
+ *   unique datum sequence referenced by active tolerances (e.g. `[A]`, `[B]`, `[A|B]`, `[B|A]`, `[A|B|C]`),
+ *   so the SAME datum letter `B` genuinely becomes primary in `[B]` / `[B|A]` and secondary in `[A|B]`!
+ */
+export function computeAllAssociatedDatums(
+  model: CadModel,
+  datums: DatumMap,
+  tolerances: ToleranceSpec[],
+  state: DeformState,
+  visualScale = 1.0,
+  datumAssociations?: Partial<DatumAssociationMap>,
+  sizeTolerances?: SizeToleranceSpec[],
+): AssocDrfContext {
+  const defaultSeq: DatumLabel[] = (['A', 'B', 'C'] as DatumLabel[]).filter((l) => !!datums[l]);
+
+  // Pass 1: Solve canonical physical base DRF (A -> B -> C) so every datum's physical deformed surface is established once
+  const baseCtx = computeAssociatedDrfForSequence(
+    defaultSeq,
+    model,
+    datums,
+    tolerances,
+    state,
+    visualScale,
+    datumAssociations,
+    null,
+    sizeTolerances,
+  );
+
+  const bySequence: Record<string, AssocDrfContext> = {};
+  const defaultKey = defaultSeq.join('|');
+  if (defaultKey) {
+    bySequence[defaultKey] = baseCtx;
+  }
+
+  // Pass 2: Collect every distinct datum sequence referenced by active tolerances (preserving exact order!)
+  const uniqueSeqs = new Map<string, DatumLabel[]>();
+  for (const tol of tolerances) {
+    if (!tol.active || tol.datums.length === 0) continue;
+    const validSeq = tol.datums.filter((lbl) => !!datums[lbl]);
+    if (validSeq.length === 0) continue;
+    const key = validSeq.join('|');
+    if (!bySequence[key] && !uniqueSeqs.has(key)) {
+      uniqueSeqs.set(key, validSeq);
+    }
+  }
+
+  for (const [key, seq] of uniqueSeqs) {
+    bySequence[key] = computeAssociatedDrfForSequence(
+      seq,
+      model,
+      datums,
+      tolerances,
+      state,
+      visualScale,
+      datumAssociations,
+      baseCtx,
+      sizeTolerances,
+    );
+  }
+
+  baseCtx.bySequence = bySequence;
+  return baseCtx;
 }
