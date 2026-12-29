@@ -36,8 +36,16 @@ export interface ToleranceSpec {
   active: boolean;
 }
 
-/** DIN EN ISO 14405-1 linear size specification operator (starting with LP; extensible to GG/GX/GN/E). */
-export type SizeOperator = 'LP';
+/**
+ * DIN EN ISO 14405-1 linear size specification operators:
+ * - `LP`: Lokales Zweipunktmaß (Two-point local size, ISO default)
+ * - `GG`: Gauß-Größenmaß (Least-squares global associated size)
+ * - `GX`: Pferchmaß (Maximum inscribed global associated size)
+ * - `GN`: Hüllmaß (Minimum circumscribed global associated size)
+ * - `GC`: Tschebyscheff-/Minimax-Größenmaß (Minimax global associated size)
+ * - `E`: Hüllbedingung Ⓔ (Envelope requirement / Taylor principle: MMS envelope + LMS two-point)
+ */
+export type SizeOperator = 'LP' | 'GG' | 'GX' | 'GN' | 'GC' | 'E';
 
 /** Linear Feature of Size category per DIN EN ISO 17450-1 / ISO 14405-1. */
 export type SizeFeatureKind = 'cylinder_diameter' | 'sphere_diameter' | 'parallel_planes';
@@ -56,7 +64,7 @@ export interface SizeToleranceSpec {
   upperDevMm: number;
   /** Lower limit deviation EI/ei in mm (must be < upperDevMm, e.g. -0.050 or 0.000). */
   lowerDevMm: number;
-  /** ISO 14405-1 size operator (`LP` = Lokales Zweipunktmaß). */
+  /** ISO 14405-1 size operator (`LP`, `GG`, `GX`, `GN`, `GC`, or `E`). */
   operator: SizeOperator;
   active: boolean;
 }
@@ -74,20 +82,70 @@ export interface TwoPointSample {
   inTol: boolean;
 }
 
+/** Visual 3D geometry of an associated ideal element (cylinder, sphere, or parallel plane pair) for GG/GX/GN/GC/E. */
+export type SizeAssociatedGeometry =
+  | {
+      kind: 'cylinder';
+      /** World-space midpoint of the fitted visual cylinder axis. */
+      origin: Vec3;
+      /** Unit direction of the fitted visual cylinder axis. */
+      axis: Vec3;
+      /** Visual radius in world units (matches deformed mesh scale). */
+      radius: number;
+      /** Axial length of the associated cylinder shell. */
+      length: number;
+      /** Active surface contact points (gold dots for GX/GN/GC/E; empty for GG). */
+      contactPoints: Vec3[];
+    }
+  | {
+      kind: 'sphere';
+      center: Vec3;
+      radius: number;
+      contactPoints: Vec3[];
+    }
+  | {
+      kind: 'parallel_planes';
+      /** Unit normal of the associated parallel plane pair (pointing from plane 2 toward plane 1). */
+      normal: Vec3;
+      /** Anchor point on associated plane 1 (aligned with `targetId`). */
+      origin1: Vec3;
+      /** Anchor point on associated plane 2 (aligned with `secondaryTargetId`). */
+      origin2: Vec3;
+      /** Active contact points on the opposing planes. */
+      contactPoints: Vec3[];
+    };
+
 export interface SizeMeasurementResult {
   specId: string;
   targetId: string;
   secondaryTargetId?: string | null;
   kind: SizeFeatureKind;
   operator: SizeOperator;
+  isInternal?: boolean;
   nominalMm: number;
   lowerLimitMm: number;
   upperLimitMm: number;
+  /** Minimum local two-point size LP_min in real mm. */
   minSizeMm: number;
+  /** Maximum local two-point size LP_max in real mm. */
   maxSizeMm: number;
   minSample: TwoPointSample;
   maxSample: TwoPointSample;
   samples: TwoPointSample[];
+  /** Single global associated size in real mm for `GG`, `GX`, `GN`, `GC` (or MMS envelope size for `E`). */
+  evaluatedSizeMm?: number;
+  /** For `E` (Hüllbedingung): MMS ideal envelope size (`GN` external / `GX` internal) in real mm. */
+  envelopeSizeMm?: number;
+  /** For `E`: which envelope criterion governs MMS (`GN` for external shafts/thickness, `GX` for internal bores/slots). */
+  envelopeOperator?: 'GN' | 'GX';
+  /** For `E`: whether the ideal MMS mating envelope is respected. */
+  envelopeOk?: boolean;
+  /** For `E`: whether all LMS local two-point sizes are respected. */
+  lmsOk?: boolean;
+  /** Minimum-zone form span (real mm) for `GC` / diagnostics. */
+  formSpanMm?: number;
+  /** Associated 3D visual element + active contact points for `GG`, `GX`, `GN`, `GC`, and `E`. */
+  associatedGeom?: SizeAssociatedGeometry;
   utilizationRatio: number;
   inTolerance: boolean;
 }

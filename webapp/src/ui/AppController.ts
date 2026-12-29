@@ -33,10 +33,13 @@ import {
 import { runSdtSimulation } from '../gdt/sdtSolver';
 import {
   detectSizeFeatureCandidate,
+  formatSizeLiveSummary,
+  formatSizeLiveTooltip,
   formatSizeSpecLabel,
   htmlSizeSpecFrame,
   SIZE_DEVIATION_PRESETS,
   SIZE_OPERATOR_META,
+  SIZE_OPERATOR_ORDER,
 } from '../gdt/sizeTolerance';
 import {
   createDefaultDatumAssociations,
@@ -56,6 +59,7 @@ import {
   type SdtHistogramBin,
   type SdtReport,
   type SizeFeatureKind,
+  type SizeOperator,
   type SizeToleranceSpec,
   type ToleranceSpec,
   type ToleranceType,
@@ -97,6 +101,7 @@ export class AppController {
   private editorTolType: ToleranceType = 'flatness';
   private editorValueMm = 0.02;
   private editorDrf: DatumLabel[] = [];
+  private editorSizeOperator: SizeOperator = 'LP';
   private editorSizeUpperMm = 0.05;
   private editorSizeLowerMm = -0.05;
   private editorSizePartnerId: string | null = null;
@@ -552,11 +557,12 @@ export class AppController {
     upperDevMm: number,
     lowerDevMm: number,
     secondaryTargetId?: string,
+    operator: SizeOperator = this.editorSizeOperator,
   ): { spec: SizeToleranceSpec; updated: boolean } {
     const hi = Math.max(upperDevMm, lowerDevMm);
     const lo = Math.min(upperDevMm, lowerDevMm);
     const existing = this.sizeTolerances.find((s) => {
-      if (s.kind !== kind || s.operator !== 'LP') return false;
+      if (s.kind !== kind || s.operator !== operator) return false;
       if (kind === 'parallel_planes') {
         return (
           (s.targetId === targetId && s.secondaryTargetId === secondaryTargetId)
@@ -577,7 +583,7 @@ export class AppController {
       targetId,
       secondaryTargetId,
       kind,
-      operator: 'LP',
+      operator,
       nominalMm,
       upperDevMm: hi,
       lowerDevMm: lo,
@@ -727,14 +733,14 @@ export class AppController {
     const badge = this.el<HTMLElement>('pb-util');
     const hasActiveTol =
       this.tolerances.some((t) => t.active) || this.sizeTolerances.some((s) => s.active);
-    const anySizeFail = tel.sizeMeasurements.some((m) => !m.inTolerance);
+    const failedSize = tel.sizeMeasurements.find((m) => !m.inTolerance);
     const freeMm = this.deform.generalDevMm ?? 0.06;
     if (!this.deform.enabled) {
       badge.textContent = 'Nominal (0%)';
     } else if (!hasActiveTol) {
       badge.textContent = freeMm > 1e-6 ? `Frei (${formatUm(freeMm)})` : 'Keine Toleranz';
-    } else if (anySizeFail) {
-      badge.textContent = `LP Außerhalb ✗`;
+    } else if (failedSize) {
+      badge.textContent = `${SIZE_OPERATOR_META[failedSize.operator].symbol} Außerhalb ✗`;
     } else {
       const pct = Math.min(100, tel.maxUtilPct);
       badge.textContent = pct > 0 ? `Max ${pct}% · In Zone ✓` : 'In Zone ✓';
@@ -840,8 +846,12 @@ export class AppController {
         const isSel = f.id === this.selectedId;
         const datumLbls = (['A', 'B', 'C'] as DatumLabel[]).filter((l) => this.datums[l] === f.id);
         const tolCount = this.tolerances.filter((t) => t.active && t.targetId === f.id).length;
-        const hasLp = this.sizeTolerances.some(
-          (s) => s.active && (s.targetId === f.id || s.secondaryTargetId === f.id),
+        const activeSizeOps = Array.from(
+          new Set(
+            this.sizeTolerances
+              .filter((s) => s.active && (s.targetId === f.id || s.secondaryTargetId === f.id))
+              .map((s) => s.operator),
+          ),
         );
 
         const cls = [
@@ -861,7 +871,13 @@ export class AppController {
           + `<span class="tree-name" title="${escapeHtml(f.name)}">${escapeHtml(f.name)}</span>`
           + `<span class="tree-tags">`
           + datumLbls.map((l) => svgDatumBadge(l, true)).join('')
-          + (hasLp ? `<span class="tree-lp-badge" title="Lokales Zweipunktmaß (LP) aktiv">LP</span>` : '')
+          + activeSizeOps
+            .map((op) => {
+              const om = SIZE_OPERATOR_META[op];
+              const lbl = op === 'E' ? 'Ⓔ' : op;
+              return `<span class="tree-lp-badge op-${op}" title="${escapeHtml(`${om.nameDe} ${om.symbol} aktiv`)}">${lbl}</span>`;
+            })
+            .join('')
           + (tolCount > 0 ? `<span class="panel-badge">${tolCount}</span>` : '')
           + `</span></button>`;
       }
@@ -1365,8 +1381,19 @@ export class AppController {
     const minLim = nominalMm + lo;
     const maxLim = nominalMm + hi;
 
+    const selOp = this.editorSizeOperator;
+    const opMeta = SIZE_OPERATOR_META[selOp];
+    const shortSub: Record<SizeOperator, string> = {
+      LP: '2-Punkt',
+      GG: 'Gauß L₂',
+      GX: 'Pferch',
+      GN: 'Hüll',
+      GC: 'Minimax',
+      E: 'Taylor',
+    };
+
     const existing = this.sizeTolerances.find((s) => {
-      if (s.kind !== cand.kind || s.operator !== 'LP') return false;
+      if (s.kind !== cand.kind || s.operator !== selOp) return false;
       if (cand.kind === 'parallel_planes') {
         return (
           (s.targetId === cand.targetId && s.secondaryTargetId === partnerId)
@@ -1376,14 +1403,34 @@ export class AppController {
       return s.targetId === cand.targetId;
     });
 
-    const opMeta = SIZE_OPERATOR_META.LP;
-    pane.innerHTML = `<div class="size-info-card">`
+    const opGridHtml = `<div class="form-row">`
+      + `<span class="form-label"><span>Spezifikationsoperator</span><span>ISO 14405-1</span></span>`
+      + `<div class="size-op-grid" id="size-op-grid">`
+      + SIZE_OPERATOR_ORDER.map((op) => {
+        const m = SIZE_OPERATOR_META[op];
+        const isAct = op === selOp;
+        return `<button type="button" class="size-op-btn ${isAct ? 'active' : ''}" data-size-op="${op}" style="--op-color:${m.color}" title="${escapeHtml(`${m.nameDe} (${m.dinRef}): ${m.description}`)}">`
+          + `<span class="size-op-btn-sym">${m.symbol}</span>`
+          + `<span class="size-op-btn-lbl">${shortSub[op]}</span>`
+          + `</button>`;
+      }).join('')
+      + `</div>`
+      + `<div class="size-op-desc" style="--op-color:${opMeta.color}">`
+      + `<div class="size-op-desc-head"><span>${escapeHtml(opMeta.nameDe)}</span><span class="size-op-desc-ref">${escapeHtml(opMeta.dinRef.replace('DIN EN ', ''))}</span></div>`
+      + `<div>${escapeHtml(opMeta.description)}</div>`
+      + `</div>`
+      + `</div>`;
+
+    const actionNoun = selOp === 'E' ? `Hüllbedingung ${opMeta.symbol}` : `Größenmaß ${opMeta.symbol}`;
+
+    pane.innerHTML = `<div class="size-info-card" style="border-color:${opMeta.color}59; background:${opMeta.color}14">`
       + `<div class="size-info-top">`
       + `<span class="size-info-nom">${prefix}${formatDinDecimal(nominalMm, 2)} mm</span>`
-      + `<span class="size-op-badge" title="${escapeHtml(`${opMeta.nameDe} (${opMeta.dinRef}): ${opMeta.description}`)}">${opMeta.symbol} Zweipunktmaß</span>`
+      + `<span class="size-op-badge op-${selOp}" title="${escapeHtml(`${opMeta.nameDe} (${opMeta.dinRef})`)}">${opMeta.symbol} ${shortSub[selOp]}</span>`
       + `</div>`
       + `<div class="size-info-sub">${escapeHtml(kindLbl)} · ${escapeHtml(cand.targetId)}${partnerId ? ` ↔ ${escapeHtml(partnerId)}` : ''}</div>`
       + `</div>`
+      + opGridHtml
       + partnerSelectHtml
       + `<div class="size-dev-grid">`
       + `<div class="form-row">`
@@ -1406,8 +1453,18 @@ export class AppController {
       ).join('')
       + `</div>`
       + `<button type="button" id="btn-add-size-tol" class="btn btn-size-primary" ${tolBand <= 1e-6 ? 'disabled' : ''}>`
-      + `${existing ? '✓ Größenmaß (LP) aktualisieren' : '+ Größenmaß (LP) hinzufügen'}`
+      + `${existing ? `✓ ${actionNoun} aktualisieren` : `+ ${actionNoun} hinzufügen`}`
       + `</button>`;
+
+    pane.querySelectorAll<HTMLButtonElement>('[data-size-op]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const op = btn.dataset.sizeOp as SizeOperator;
+        if (op && op !== this.editorSizeOperator) {
+          this.editorSizeOperator = op;
+          this.renderSizeEditorControls();
+        }
+      });
+    });
 
     pane.querySelector<HTMLSelectElement>('#size-partner-sel')?.addEventListener('change', (e) => {
       this.editorSizePartnerId = (e.target as HTMLSelectElement).value;
@@ -1459,6 +1516,7 @@ export class AppController {
         hiVal,
         loVal,
         partnerId,
+        this.editorSizeOperator,
       );
       this.showToast(
         updated
@@ -1469,7 +1527,7 @@ export class AppController {
     });
   }
 
-  /* ==================== RENDER: ACTIVE TOLERANCES (INLINE EDITABLE DIN FCFs & LP SIZE) ==================== */
+  /* ==================== RENDER: ACTIVE TOLERANCES (INLINE EDITABLE DIN FCFs & ISO 14405-1 SIZE) ==================== */
   private updateLiveSizeReadouts(): void {
     const tel = this.viewport.getTelemetry();
     const bySpec = new Map(tel.sizeMeasurements.map((m) => [m.specId, m]));
@@ -1481,10 +1539,8 @@ export class AppController {
       const meas = bySpec.get(spec.id);
       if (meas) {
         node.className = `size-live-readout ${meas.inTolerance ? 'ok' : 'fail'}`;
-        node.title = `Zulässiges Grenzmaß: ${formatDinDecimal(meas.lowerLimitMm, 3)} … ${formatDinDecimal(meas.upperLimitMm, 3)} mm`;
-        node.textContent =
-          `LP: ${formatDinDecimal(meas.minSizeMm, 3)} … ${formatDinDecimal(meas.maxSizeMm, 3)} mm `
-          + `${meas.inTolerance ? '✓' : '✗'}`;
+        node.title = formatSizeLiveTooltip(meas);
+        node.textContent = formatSizeLiveSummary(meas, false);
       }
     }
   }
@@ -1617,7 +1673,15 @@ export class AppController {
     this.closeContextMenu();
 
     const pop = this.el<HTMLElement>('inline-popover');
-    pop.innerHTML = `<div class="ctx-section-lbl"><span>Größenmaß (${spec.operator}) bearbeiten</span><span>${escapeHtml(spec.targetId)}</span></div>`
+    const opMeta = SIZE_OPERATOR_META[spec.operator];
+    pop.innerHTML = `<div class="ctx-section-lbl"><span>Größenmaß ${opMeta.symbol} bearbeiten</span><span>${escapeHtml(spec.targetId)}</span></div>`
+      + `<div class="pop-size-ops">`
+      + SIZE_OPERATOR_ORDER.map((op) => {
+        const m = SIZE_OPERATOR_META[op];
+        const lbl = op === 'E' ? 'Ⓔ' : op;
+        return `<button type="button" class="ctx-size-op-btn ${op === spec.operator ? 'active' : ''}" data-pop-size-op="${op}" style="--op-color:${m.color}" title="${escapeHtml(`${m.nameDe} (${m.dinRef})`)}">${lbl}</button>`;
+      }).join('')
+      + `</div>`
       + `<div class="size-dev-grid">`
       + `<div class="form-row"><label class="form-label" for="pop-size-up"><span>ES (mm)</span></label>`
       + `<input type="number" id="pop-size-up" class="form-input form-input-mono" min="-2" max="2" step="0.005" value="${spec.upperDevMm.toFixed(3)}" /></div>`
@@ -1646,6 +1710,18 @@ export class AppController {
       this.refreshAll(true);
     };
 
+    pop.querySelectorAll<HTMLButtonElement>('[data-pop-size-op]').forEach((b) => {
+      b.addEventListener('click', () => {
+        const nextOp = b.dataset.popSizeOp as SizeOperator;
+        if (!nextOp || nextOp === spec.operator) return;
+        spec.operator = nextOp;
+        this.editorSizeOperator = nextOp;
+        this.showToast(`Größenmaß-Operator geändert: ${formatSizeSpecLabel(spec)}`);
+        this.closePopovers();
+        this.refreshAll(true);
+      });
+    });
+
     const upInp = pop.querySelector<HTMLInputElement>('#pop-size-up')!;
     const loInp = pop.querySelector<HTMLInputElement>('#pop-size-lo')!;
     pop.querySelector<HTMLButtonElement>('#pop-size-ok')?.addEventListener('click', () =>
@@ -1661,7 +1737,7 @@ export class AppController {
     pop.classList.add('open');
     const r = anchor.getBoundingClientRect();
     const pw = pop.offsetWidth || 270;
-    const ph = pop.offsetHeight || 160;
+    const ph = pop.offsetHeight || 195;
     const left = Math.min(window.innerWidth - pw - 10, Math.max(10, r.left));
     const top = Math.min(window.innerHeight - ph - 10, Math.max(10, r.bottom + 6));
     pop.style.left = `${left}px`;
@@ -2419,16 +2495,19 @@ export class AppController {
         .join('')
       + `</div>`;
 
-    // ISO 14405-1 Linear Size (LP) section for eligible Features of Size
+    // ISO 14405-1 Linear Size section (LP / GG / GX / GN / GC / E) for eligible Features of Size
     const sizeCand = detectSizeFeatureCandidate(activeId, this.model);
-    const existingSize =
+    const matchingSizes =
       sizeCand.eligible && sizeCand.kind
-        ? this.sizeTolerances.find((s) =>
-            s.kind === sizeCand.kind
-            && s.operator === 'LP'
-            && (s.targetId === sizeCand.targetId || s.secondaryTargetId === sizeCand.targetId),
-          ) ?? null
-        : null;
+        ? this.sizeTolerances.filter(
+            (s) =>
+              s.kind === sizeCand.kind
+              && (s.targetId === sizeCand.targetId || s.secondaryTargetId === sizeCand.targetId),
+          )
+        : [];
+    const existingSize =
+      matchingSizes.find((s) => s.operator === this.editorSizeOperator) ?? matchingSizes[0] ?? null;
+    const activeCtxOp: SizeOperator = existingSize?.operator ?? this.editorSizeOperator;
     let ctxSizeHtml = '';
     if (sizeCand.eligible && sizeCand.kind && sizeCand.nominalMm !== undefined) {
       const prefix =
@@ -2437,23 +2516,32 @@ export class AppController {
       const nomShow = existingSize?.nominalMm ?? defPartner?.nominalMm ?? sizeCand.nominalMm;
       const upShow = existingSize?.upperDevMm ?? this.editorSizeUpperMm;
       const loShow = existingSize?.lowerDevMm ?? this.editorSizeLowerMm;
+      const opMeta = SIZE_OPERATOR_META[activeCtxOp];
       const previewSpec: SizeToleranceSpec = existingSize ?? {
         id: 'preview',
         targetId: sizeCand.targetId,
         secondaryTargetId: defPartner?.partnerId,
         kind: sizeCand.kind,
-        operator: 'LP',
+        operator: activeCtxOp,
         nominalMm: nomShow,
         upperDevMm: Math.max(upShow, loShow),
         lowerDevMm: Math.min(upShow, loShow),
         active: true,
       };
       ctxSizeHtml = `<div class="ctx-section-lbl"><span>Größenmaß (ISO 14405-1)</span><span class="ctx-section-hint">${prefix}${formatDinDecimal(nomShow, 2)} mm</span></div>`
-        + `<div class="ctx-size-box">`
-        + `<button type="button" class="btn btn-sm ctx-size-toggle ${existingSize ? 'assigned' : ''}" id="ctx-size-toggle" title="${existingSize ? 'Größenmaß (LP) entfernen' : 'Lokales Zweipunktmaß (LP) zuweisen'}">`
+        + `<div class="ctx-size-box" style="border-color:${opMeta.color}55; background:${opMeta.color}10">`
+        + `<button type="button" class="btn btn-sm ctx-size-toggle ${existingSize ? 'assigned' : ''}" id="ctx-size-toggle" style="${existingSize ? `border-color:${opMeta.color}; background:${opMeta.color}28;` : ''}" title="${existingSize ? `Größenmaß ${opMeta.symbol} entfernen` : `${opMeta.nameDe} ${opMeta.symbol} zuweisen`}">`
         + `<span>📏 ${escapeHtml(formatSizeSpecLabel(previewSpec))}</span>`
         + `<span>${existingSize ? '✓ Aktiv' : '+ Anlegen'}</span>`
         + `</button>`
+        + `<div class="ctx-size-ops">`
+        + SIZE_OPERATOR_ORDER.map((op) => {
+          const m = SIZE_OPERATOR_META[op];
+          const lbl = op === 'E' ? 'Ⓔ' : op;
+          const isAct = op === activeCtxOp && !!existingSize;
+          return `<button type="button" class="ctx-size-op-btn ${isAct ? 'active' : ''}" data-ctx-size-op="${op}" style="--op-color:${m.color}" title="${escapeHtml(`${m.nameDe} ${m.symbol} (${m.dinRef})`)}">${lbl}</button>`;
+        }).join('')
+        + `</div>`
         + (existingSize
           ? `<div class="ctx-size-inputs">`
             + `<label>ES <input type="number" id="ctx-size-up" min="-2" max="2" step="0.005" value="${existingSize.upperDevMm.toFixed(3)}" /></label>`
@@ -2546,11 +2634,12 @@ export class AppController {
       });
     });
 
-    // Context-menu ISO 14405-1 Size (LP) toggle & inline ES/EI inputs
+    // Context-menu ISO 14405-1 Size toggle, 1-click operator strip & inline ES/EI inputs
     menu.querySelector('#ctx-size-toggle')?.addEventListener('click', () => {
       if (existingSize) {
+        const sym = SIZE_OPERATOR_META[existingSize.operator].symbol;
         this.sizeTolerances = this.sizeTolerances.filter((s) => s.id !== existingSize.id);
-        this.showToast(`Größenmaß (LP) von ${sizeCand.targetId} entfernt.`);
+        this.showToast(`Größenmaß ${sym} von ${sizeCand.targetId} entfernt.`);
       } else if (sizeCand.eligible && sizeCand.kind && sizeCand.nominalMm !== undefined) {
         const partner = sizeCand.oppositePlanes?.[0];
         const nomVal = partner?.nominalMm ?? sizeCand.nominalMm;
@@ -2561,11 +2650,39 @@ export class AppController {
           this.editorSizeUpperMm,
           this.editorSizeLowerMm,
           partner?.partnerId,
+          activeCtxOp,
         );
         this.showToast(`Größenmaß ${formatSizeSpecLabel(spec)} zugewiesen.`);
       }
       this.refreshAll(true);
       this.renderContextMenu();
+    });
+
+    menu.querySelectorAll<HTMLButtonElement>('[data-ctx-size-op]').forEach((b) => {
+      b.addEventListener('click', () => {
+        const op = b.dataset.ctxSizeOp as SizeOperator;
+        if (!op) return;
+        this.editorSizeOperator = op;
+        if (existingSize) {
+          existingSize.operator = op;
+          this.showToast(`Operator gewechselt: ${formatSizeSpecLabel(existingSize)}`);
+        } else if (sizeCand.eligible && sizeCand.kind && sizeCand.nominalMm !== undefined) {
+          const partner = sizeCand.oppositePlanes?.[0];
+          const nomVal = partner?.nominalMm ?? sizeCand.nominalMm;
+          const { spec } = this.upsertSizeTolInternal(
+            sizeCand.targetId,
+            sizeCand.kind,
+            nomVal,
+            this.editorSizeUpperMm,
+            this.editorSizeLowerMm,
+            partner?.partnerId,
+            op,
+          );
+          this.showToast(`Größenmaß ${formatSizeSpecLabel(spec)} zugewiesen.`);
+        }
+        this.refreshAll(true);
+        this.renderContextMenu();
+      });
     });
 
     const ctxSizeUp = menu.querySelector<HTMLInputElement>('#ctx-size-up');
