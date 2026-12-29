@@ -36,6 +36,62 @@ export interface ToleranceSpec {
   active: boolean;
 }
 
+/** DIN EN ISO 14405-1 linear size specification operator (starting with LP; extensible to GG/GX/GN/E). */
+export type SizeOperator = 'LP';
+
+/** Linear Feature of Size category per DIN EN ISO 17450-1 / ISO 14405-1. */
+export type SizeFeatureKind = 'cylinder_diameter' | 'sphere_diameter' | 'parallel_planes';
+
+/** Linear size tolerance specification (Größenmaß) on a cylinder, sphere, or pair of opposite parallel planes. */
+export interface SizeToleranceSpec {
+  id: string;
+  /** Primary target feature ID (cylinder, sphere, or first plane of a parallel pair). */
+  targetId: string;
+  /** Second opposite parallel plane ID (only for `kind === 'parallel_planes'`). */
+  secondaryTargetId?: string | null;
+  kind: SizeFeatureKind;
+  /** Nominal linear size in mm (diameter ⌀d or parallel-plane distance L). */
+  nominalMm: number;
+  /** Upper limit deviation ES/es in mm (e.g. +0.050 or +0.021). */
+  upperDevMm: number;
+  /** Lower limit deviation EI/ei in mm (must be < upperDevMm, e.g. -0.050 or 0.000). */
+  lowerDevMm: number;
+  /** ISO 14405-1 size operator (`LP` = Lokales Zweipunktmaß). */
+  operator: SizeOperator;
+  active: boolean;
+}
+
+export interface TwoPointSample {
+  /** Deformed world-space point 1 (with visual ampScale applied). */
+  p1: Vec3;
+  /** Deformed world-space opposite point 2 (with visual ampScale applied). */
+  p2: Vec3;
+  /** Physical local two-point size in real mm (invariant to visual ampScale). */
+  sizeMm: number;
+  /** Signed deviation from nominal size in real mm (`sizeMm - nominalMm`). */
+  devMm: number;
+  /** True iff `lowerLimitMm <= sizeMm <= upperLimitMm`. */
+  inTol: boolean;
+}
+
+export interface SizeMeasurementResult {
+  specId: string;
+  targetId: string;
+  secondaryTargetId?: string | null;
+  kind: SizeFeatureKind;
+  operator: SizeOperator;
+  nominalMm: number;
+  lowerLimitMm: number;
+  upperLimitMm: number;
+  minSizeMm: number;
+  maxSizeMm: number;
+  minSample: TwoPointSample;
+  maxSample: TwoPointSample;
+  samples: TwoPointSample[];
+  utilizationRatio: number;
+  inTolerance: boolean;
+}
+
 export interface DrfAnalysis {
   lockedDofs: string[];
   freeDofs: string[];
@@ -167,6 +223,10 @@ export interface AssocDrfContext {
   axesByLabel: Partial<Record<DatumLabel, AssociatedAxisDatum>>;
   datums: DatumMap;
   datumAssociations?: Partial<DatumAssociationMap>;
+  /** Exact datum precedence sequence for which this context was solved (e.g. ['B'] or ['B', 'A'] or ['A', 'B', 'C']). */
+  sequence?: DatumLabel[];
+  /** Per-specification associated DRFs keyed by `seq.join('|')` (ISO 5459: every tolerance builds its own DRF!). */
+  bySequence?: Record<string, AssocDrfContext>;
 }
 
 /** Rigid 3D orientation & anchor frame of a tolerance zone coupled to its live associated DRF (or floating form frame). */

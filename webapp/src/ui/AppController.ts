@@ -32,6 +32,13 @@ import {
 } from '../gdt/dofValidator';
 import { runSdtSimulation } from '../gdt/sdtSolver';
 import {
+  detectSizeFeatureCandidate,
+  formatSizeSpecLabel,
+  htmlSizeSpecFrame,
+  SIZE_DEVIATION_PRESETS,
+  SIZE_OPERATOR_META,
+} from '../gdt/sizeTolerance';
+import {
   createDefaultDatumAssociations,
   DEFAULT_DATUM_ASSOCIATION,
   type AssemblyChainReport,
@@ -48,6 +55,8 @@ import {
   type PartDisplayMode,
   type SdtHistogramBin,
   type SdtReport,
+  type SizeFeatureKind,
+  type SizeToleranceSpec,
   type ToleranceSpec,
   type ToleranceType,
 } from '../gdt/types';
@@ -77,13 +86,20 @@ export class AppController {
   private datums: DatumMap = { A: null, B: null, C: null };
   private datumAssociations: DatumAssociationMap = createDefaultDatumAssociations();
   private tolerances: ToleranceSpec[] = [];
+  private sizeTolerances: SizeToleranceSpec[] = [];
+  private activeDrfSeqKey: string | null = null;
   private selectedId: string | null = null;
   private nextTolId = 1;
+  private nextSizeId = 1;
 
   // Editor form state
+  private editorTab: 'gdt' | 'size' = 'gdt';
   private editorTolType: ToleranceType = 'flatness';
   private editorValueMm = 0.02;
   private editorDrf: DatumLabel[] = [];
+  private editorSizeUpperMm = 0.05;
+  private editorSizeLowerMm = -0.05;
+  private editorSizePartnerId: string | null = null;
   private ctxValueMm = 0.02;
   private ctxDrf: DatumLabel[] = [];
   private ctxDrfUserTouched = false;
@@ -281,7 +297,11 @@ export class AppController {
     this.datums = { A: null, B: null, C: null };
     this.datumAssociations = createDefaultDatumAssociations();
     this.tolerances = [];
+    this.sizeTolerances = [];
+    this.activeDrfSeqKey = null;
+    this.editorSizePartnerId = null;
     this.nextTolId = 1;
+    this.nextSizeId = 1;
     this.envelopeTargetOverride = null;
     this.treeFilterQuery = '';
     this.showAddMateForm = false;
@@ -375,11 +395,19 @@ export class AppController {
     this.datums = { ...proj.datums };
     this.datumAssociations = sanitizeDatumAssociations(proj.datumAssociations);
     this.tolerances = proj.tolerances.map((t) => ({ ...t, datums: [...t.datums] }));
+    this.sizeTolerances = (proj.sizeTolerances ?? []).map((s) => ({ ...s }));
+    this.activeDrfSeqKey = null;
+    this.editorSizePartnerId = null;
     const maxTid = this.tolerances.reduce((acc, t) => {
       const m = /^T(\d+)$/.exec(t.id);
       return m ? Math.max(acc, Number(m[1])) : acc;
     }, 0);
     this.nextTolId = maxTid + 1;
+    const maxSid = this.sizeTolerances.reduce((acc, s) => {
+      const m = /^S(\d+)$/.exec(s.id);
+      return m ? Math.max(acc, Number(m[1])) : acc;
+    }, 0);
+    this.nextSizeId = maxSid + 1;
     this.envelopeTargetOverride = null;
     this.treeFilterQuery = '';
     this.showAddMateForm = false;
@@ -446,6 +474,7 @@ export class AppController {
       datums: { ...this.datums },
       datumAssociations: { ...this.datumAssociations },
       tolerances: this.tolerances.map((t) => ({ ...t, datums: [...t.datums] })),
+      sizeTolerances: this.sizeTolerances.map((s) => ({ ...s })),
       assemblyMates: this.assemblyMates.map((m) => ({ ...m })),
       assemblyClosing: this.assemblyClosing ? { ...this.assemblyClosing } : null,
       assemblyView: {
@@ -516,6 +545,48 @@ export class AppController {
     return spec;
   }
 
+  private upsertSizeTolInternal(
+    targetId: string,
+    kind: SizeFeatureKind,
+    nominalMm: number,
+    upperDevMm: number,
+    lowerDevMm: number,
+    secondaryTargetId?: string,
+  ): { spec: SizeToleranceSpec; updated: boolean } {
+    const hi = Math.max(upperDevMm, lowerDevMm);
+    const lo = Math.min(upperDevMm, lowerDevMm);
+    const existing = this.sizeTolerances.find((s) => {
+      if (s.kind !== kind || s.operator !== 'LP') return false;
+      if (kind === 'parallel_planes') {
+        return (
+          (s.targetId === targetId && s.secondaryTargetId === secondaryTargetId)
+          || (s.targetId === secondaryTargetId && s.secondaryTargetId === targetId)
+        );
+      }
+      return s.targetId === targetId;
+    });
+    if (existing) {
+      existing.nominalMm = nominalMm;
+      existing.upperDevMm = hi;
+      existing.lowerDevMm = lo;
+      existing.active = true;
+      return { spec: existing, updated: true };
+    }
+    const spec: SizeToleranceSpec = {
+      id: `S${this.nextSizeId++}`,
+      targetId,
+      secondaryTargetId,
+      kind,
+      operator: 'LP',
+      nominalMm,
+      upperDevMm: hi,
+      lowerDevMm: lo,
+      active: true,
+    };
+    this.sizeTolerances.push(spec);
+    return { spec, updated: false };
+  }
+
   private handleViewportSelect(id: string | null, hits: HitCandidate[], cycled: boolean): void {
     this.closePopovers();
     this.selectedId = id;
@@ -583,6 +654,16 @@ export class AppController {
     } else if (this.selectedId) {
       this.editorDrf = pickBestDrfFor(this.editorTolType, this.selectedId, this.datums, this.model);
     }
+
+    // Sync default opposite parallel plane partner for ISO 14405-1 size editor
+    const sizeCand = detectSizeFeatureCandidate(this.selectedId, this.model);
+    if (sizeCand.eligible && sizeCand.kind === 'parallel_planes' && sizeCand.oppositePlanes?.length) {
+      if (!sizeCand.oppositePlanes.some((p) => p.partnerId === this.editorSizePartnerId)) {
+        this.editorSizePartnerId = sizeCand.oppositePlanes[0].partnerId;
+      }
+    } else {
+      this.editorSizePartnerId = null;
+    }
   }
 
   private refreshAll(rebuildGeometry: boolean, allowAutoSave = true): void {
@@ -607,10 +688,20 @@ export class AppController {
       this.assemblyChainReport = null;
     }
 
+    // Ensure activeDrfSeqKey still points to an existing DRF sequence (or fallback to Auto)
+    if (this.activeDrfSeqKey && this.activeDrfSeqKey !== '__global__') {
+      const validKeys = new Set(this.getDistinctDrfSequences().map((x) => x.key));
+      if (!validKeys.has(this.activeDrfSeqKey)) {
+        this.activeDrfSeqKey = null;
+      }
+    }
+
     this.viewport.syncState({
       datums: this.datums,
       datumAssociations: this.datumAssociations,
       tolerances: this.tolerances,
+      sizeTolerances: this.sizeTolerances,
+      activeDrfSeqKey: this.activeDrfSeqKey,
       deformState: this.deform,
       selectedId: this.selectedId,
       activeEnvelopeTargetId: this.envelopeTargetOverride,
@@ -634,12 +725,16 @@ export class AppController {
   private updateTelemetryBadge(): void {
     const tel = this.viewport.getTelemetry();
     const badge = this.el<HTMLElement>('pb-util');
-    const hasActiveTol = this.tolerances.some((t) => t.active);
+    const hasActiveTol =
+      this.tolerances.some((t) => t.active) || this.sizeTolerances.some((s) => s.active);
+    const anySizeFail = tel.sizeMeasurements.some((m) => !m.inTolerance);
     const freeMm = this.deform.generalDevMm ?? 0.06;
     if (!this.deform.enabled) {
       badge.textContent = 'Nominal (0%)';
     } else if (!hasActiveTol) {
       badge.textContent = freeMm > 1e-6 ? `Frei (${formatUm(freeMm)})` : 'Keine Toleranz';
+    } else if (anySizeFail) {
+      badge.textContent = `LP Außerhalb ✗`;
     } else {
       const pct = Math.min(100, tel.maxUtilPct);
       badge.textContent = pct > 0 ? `Max ${pct}% · In Zone ✓` : 'In Zone ✓';
@@ -745,6 +840,9 @@ export class AppController {
         const isSel = f.id === this.selectedId;
         const datumLbls = (['A', 'B', 'C'] as DatumLabel[]).filter((l) => this.datums[l] === f.id);
         const tolCount = this.tolerances.filter((t) => t.active && t.targetId === f.id).length;
+        const hasLp = this.sizeTolerances.some(
+          (s) => s.active && (s.targetId === f.id || s.secondaryTargetId === f.id),
+        );
 
         const cls = [
           'tree-item',
@@ -763,6 +861,7 @@ export class AppController {
           + `<span class="tree-name" title="${escapeHtml(f.name)}">${escapeHtml(f.name)}</span>`
           + `<span class="tree-tags">`
           + datumLbls.map((l) => svgDatumBadge(l, true)).join('')
+          + (hasLp ? `<span class="tree-lp-badge" title="Lokales Zweipunktmaß (LP) aktiv">LP</span>` : '')
           + (tolCount > 0 ? `<span class="panel-badge">${tolCount}</span>` : '')
           + `</span></button>`;
       }
@@ -855,29 +954,68 @@ export class AppController {
   }
 
   /* ==================== RENDER: DRF & ISO 5459 ==================== */
+  private getDistinctDrfSequences(): Array<{ key: string; seq: DatumLabel[]; count: number }> {
+    const map = new Map<string, { key: string; seq: DatumLabel[]; count: number }>();
+    for (const tol of this.tolerances) {
+      if (!tol.active || tol.datums.length === 0) continue;
+      const valid = tol.datums.filter((d) => !!this.datums[d]);
+      if (valid.length === 0) continue;
+      const key = valid.join('|');
+      const prev = map.get(key);
+      if (prev) prev.count++;
+      else map.set(key, { key, seq: valid, count: 1 });
+    }
+    return [...map.values()];
+  }
+
   private renderAssocSummary(): void {
     const tel = this.viewport.getTelemetry();
     const assocEl = this.el<HTMLElement>('drf-assoc-summary');
     if (this.deform.showAssocDatums && (tel.assocPlanes.length > 0 || tel.assocAxes.length > 0)) {
+      const seq = tel.displayedAssocDrf?.sequence ?? [];
+      const rankNames = ['Primär', 'Sekundär', 'Tertiär'];
+      const rankOf = (lbl: DatumLabel): string => {
+        const idx = seq.indexOf(lbl);
+        return idx >= 0 && idx < rankNames.length ? rankNames[idx] : '';
+      };
+
       const lines: string[] = [];
+      if (tel.displayedDrfSeqKey) {
+        const modeLabel =
+          this.activeDrfSeqKey === '__global__'
+            ? 'Gesamtmodell'
+            : this.activeDrfSeqKey
+              ? 'Spezifikations-DRF'
+              : 'Auto (gewählte Spezifikation)';
+        lines.push(
+          `<div style="font-weight:700; border-bottom:1px solid rgba(16,185,129,0.25); padding-bottom:3px; margin-bottom:2px;">`
+            + `Bezugssystem [${tel.displayedDrfSeqKey.replace(/\|/g, ' | ')}] · ${modeLabel}`
+            + `</div>`,
+        );
+      }
+
       for (const ap of tel.assocPlanes) {
+        const role = rankOf(ap.label);
+        const roleTag = role ? ` · ${role}` : '';
         const ptWord = ap.contactPoints.length === 1 ? 'Hochpunkt' : 'Hochpunkte';
         if (ap.association === 'GM') {
           const maxDev = Math.max(ap.maxGapMm, ap.maxPenetrationMm);
           lines.push(
-            `<div><strong>◫ Bezug ${ap.label}[GM] (${ap.featId})</strong>: KMG-Ausgleichsebene (ohne Kontakt) · Kippung ${formatDinDecimal(ap.tiltDeg, 3)}° · Abw. ±${formatUm(maxDev)}</div>`,
+            `<div><strong>◫ Bezug ${ap.label}[GM] (${ap.featId}${roleTag})</strong>: KMG-Ausgleichsebene (ohne Kontakt) · Kippung ${formatDinDecimal(ap.tiltDeg, 3)}° · Abw. ±${formatUm(maxDev)}</div>`,
           );
         } else if (ap.association === 'GE') {
           lines.push(
-            `<div><strong>◫ Bezug ${ap.label}[GE] (${ap.featId})</strong>: Gauß außen (ISO 2024) · ${ap.contactPoints.length} ${ptWord} · Kippung ${formatDinDecimal(ap.tiltDeg, 3)}° · Max. Spalt ${formatUm(ap.maxGapMm)}</div>`,
+            `<div><strong>◫ Bezug ${ap.label}[GE] (${ap.featId}${roleTag})</strong>: Gauß außen (ISO 2024) · ${ap.contactPoints.length} ${ptWord} · Kippung ${formatDinDecimal(ap.tiltDeg, 3)}° · Max. Spalt ${formatUm(ap.maxGapMm)}</div>`,
           );
         } else {
           lines.push(
-            `<div><strong>◫ Bezug ${ap.label}[CE] (${ap.featId})</strong>: Prüfplatte berührt ${ap.contactPoints.length} ${ptWord} · Kippung ${formatDinDecimal(ap.tiltDeg, 3)}° · Max. Spalt ${formatUm(ap.maxGapMm)}</div>`,
+            `<div><strong>◫ Bezug ${ap.label}[CE] (${ap.featId}${roleTag})</strong>: Prüfplatte berührt ${ap.contactPoints.length} ${ptWord} · Kippung ${formatDinDecimal(ap.tiltDeg, 3)}° · Max. Spalt ${formatUm(ap.maxGapMm)}</div>`,
           );
         }
       }
       for (const aa of tel.assocAxes) {
+        const role = rankOf(aa.label);
+        const roleTag = role ? ` · ${role}` : '';
         const isCone = aa.radiusMin !== undefined;
         const baseKind = isCone
           ? aa.isInternal
@@ -895,7 +1033,7 @@ export class AppController {
               ? `Gauß-${baseKind} (ISO 2024)`
               : `${baseKind} + ideale Bezugsachse`;
         lines.push(
-          `<div><strong>◫ Bezug ${aa.label}[${aa.association}] (${aa.featId})</strong>: ${kind} · Abweichung ${formatUm(aa.maxDeviationMm)}</div>`,
+          `<div><strong>◫ Bezug ${aa.label}[${aa.association}] (${aa.featId}${roleTag})</strong>: ${kind} · Abweichung ${formatUm(aa.maxDeviationMm)}</div>`,
         );
       }
       assocEl.innerHTML = `<div class="alert-box alert-info">${lines.join('')}</div>`;
@@ -987,6 +1125,43 @@ export class AppController {
       )
       .join('');
 
+    // Per-Specification ISO 5459 DRF Switcher (shows independent datum hierarchies per tolerance!)
+    const swEl = document.getElementById('drf-spec-switcher');
+    if (swEl) {
+      const seqs = this.getDistinctDrfSequences();
+      const globalKey = (['A', 'B', 'C'] as DatumLabel[]).filter((l) => !!this.datums[l]).join('|');
+      const showSwitcher =
+        seqs.length >= 2 || (seqs.length === 1 && globalKey && seqs[0].key !== globalKey);
+      if (showSwitcher) {
+        const pills: string[] = [
+          `<button type="button" class="drf-spec-pill ${this.activeDrfSeqKey === null ? 'active' : ''}" data-drf-seq="" title="Automatisch das Bezugssystem der aktuell gewählten Toleranz anzeigen">Auto</button>`,
+        ];
+        if (globalKey) {
+          pills.push(
+            `<button type="button" class="drf-spec-pill ${this.activeDrfSeqKey === '__global__' ? 'active' : ''}" data-drf-seq="__global__" title="Gesamthierarchie ${globalKey.replace(/\|/g, ' → ')} anzeigen">Global ${globalKey.replace(/\|/g, '|')}</button>`,
+          );
+        }
+        for (const s of seqs) {
+          pills.push(
+            `<button type="button" class="drf-spec-pill ${this.activeDrfSeqKey === s.key ? 'active' : ''}" data-drf-seq="${s.key}" title="Eigenes ISO-5459-Bezugssystem [${s.seq.join(' | ')}] (${s.count} Spezifikation${s.count > 1 ? 'en' : ''})">[${s.seq.join('|')}]</button>`,
+          );
+        }
+        swEl.innerHTML = `<div class="drf-spec-bar">`
+          + `<div class="drf-spec-head"><span>Spezifikations-DRF (ISO 5459)</span><span>${seqs.length} Systeme</span></div>`
+          + `<div class="drf-spec-pills">${pills.join('')}</div>`
+          + `</div>`;
+        swEl.querySelectorAll<HTMLButtonElement>('[data-drf-seq]').forEach((btn) => {
+          btn.addEventListener('click', () => {
+            const val = btn.dataset.drfSeq ?? '';
+            this.activeDrfSeqKey = val === '' ? null : val;
+            this.refreshAll(true, false);
+          });
+        });
+      } else {
+        swEl.innerHTML = '';
+      }
+    }
+
     // ISO 5459 Associated Datum Summary
     this.renderAssocSummary();
 
@@ -1057,6 +1232,17 @@ export class AppController {
 
   /* ==================== RENDER: CONTEXT-SENSITIVE TOLERANCE EDITOR ==================== */
   private renderEditorControls(): void {
+    // Sync segmented tab visibility (Form & Lage vs. Größenmaß (LP))
+    const gdtPane = document.getElementById('editor-gdt-pane');
+    const sizePane = document.getElementById('editor-size-pane');
+    if (gdtPane) gdtPane.style.display = this.editorTab === 'gdt' ? 'flex' : 'none';
+    if (sizePane) sizePane.style.display = this.editorTab === 'size' ? 'flex' : 'none';
+    document.querySelectorAll<HTMLButtonElement>('[data-editor-tab]').forEach((btn) => {
+      const isAct = btn.dataset.editorTab === this.editorTab;
+      btn.classList.toggle('active', isAct);
+      btn.setAttribute('aria-selected', isAct ? 'true' : 'false');
+    });
+
     const grid = this.el<HTMLElement>('tol-type-grid');
     let allowedCount = 0;
 
@@ -1090,20 +1276,24 @@ export class AppController {
     this.el<HTMLInputElement>('tol-val').value = this.editorValueMm.toFixed(3);
     this.el<HTMLElement>('tol-val-um').textContent = formatUm(this.editorValueMm);
 
-    // DRF toggle row
+    // DRF toggle row with live precedence rank badges (1, 2, 3) so [B|A] vs [A|B] is explicit
     const isForm = TOL_META[this.editorTolType].isForm;
     const drfPicks = this.el<HTMLElement>('tol-drf-picks');
     this.el<HTMLElement>('tol-drf-hint').textContent = isForm
       ? 'Formtoleranz – kein Bezug zulässig'
-      : 'Primär / Sekundär / Tertiär';
+      : this.editorDrf.length > 0
+        ? `Reihenfolge: ${this.editorDrf.join(' | ')}`
+        : 'Klick-Reihenfolge = Primär → Sek. → Tert.';
 
     drfPicks.innerHTML = (['A', 'B', 'C'] as DatumLabel[])
       .map((lbl) => {
         const assigned = !!this.datums[lbl];
-        const active = !isForm && this.editorDrf.includes(lbl);
+        const rankIdx = !isForm ? this.editorDrf.indexOf(lbl) : -1;
+        const active = rankIdx >= 0;
         const disabled = isForm || !assigned;
         const refLbl = formatDatumRef(lbl, this.datumAssociations);
-        return `<button type="button" class="drf-pick-btn ${active ? 'active' : ''}" data-drf-lbl="${lbl}" ${disabled ? 'disabled' : ''} title="${assigned ? `Bezug ${refLbl} (${this.datums[lbl]})` : `Bezug ${lbl} ist nicht belegt`}">${refLbl}</button>`;
+        const rankSup = active ? `<sup class="drf-rank-sup">${rankIdx + 1}</sup>` : '';
+        return `<button type="button" class="drf-pick-btn ${active ? 'active' : ''}" data-drf-lbl="${lbl}" ${disabled ? 'disabled' : ''} title="${assigned ? `Bezug ${refLbl} (${this.datums[lbl]}) – Klick-Reihenfolge bestimmt Primär/Sekundär/Tertiär` : `Bezug ${lbl} ist nicht belegt`}">${rankSup}${refLbl}</button>`;
       })
       .join('');
 
@@ -1118,19 +1308,201 @@ export class AppController {
         this.renderEditorControls();
       });
     });
+
+    this.renderSizeEditorControls();
   }
 
-  /* ==================== RENDER: ACTIVE TOLERANCES (INLINE EDITABLE DIN FCFs) ==================== */
+  private renderSizeEditorControls(): void {
+    const pane = document.getElementById('editor-size-pane');
+    if (!pane) return;
+
+    const cand = detectSizeFeatureCandidate(this.selectedId, this.model);
+    if (!cand.eligible || !cand.kind) {
+      pane.innerHTML = `<div class="alert-box alert-warn">`
+        + `<strong>Kein lineares Größenelement</strong>`
+        + `<span>${escapeHtml(cand.reason)}</span>`
+        + `</div>`
+        + `<div style="font-size:10.5px; color:var(--text-muted);">Zulässig nach DIN EN ISO 14405-1: Zylinder (⌀), Kugel (S⌀) oder zwei gegenüberliegende parallele Ebenen.</div>`;
+      return;
+    }
+
+    let nominalMm = cand.nominalMm ?? 0;
+    let partnerId: string | undefined;
+    let partnerSelectHtml = '';
+    if (cand.kind === 'parallel_planes' && cand.oppositePlanes && cand.oppositePlanes.length > 0) {
+      const picked =
+        cand.oppositePlanes.find((p) => p.partnerId === this.editorSizePartnerId)
+        ?? cand.oppositePlanes[0];
+      this.editorSizePartnerId = picked.partnerId;
+      partnerId = picked.partnerId;
+      nominalMm = picked.nominalMm;
+      partnerSelectHtml = `<div class="form-row">`
+        + `<label class="form-label" for="size-partner-sel"><span>Gegenebene</span><span>${picked.isInternal ? 'Innenmaß (Nut)' : 'Außenmaß'}</span></label>`
+        + `<select id="size-partner-sel" class="form-select">`
+        + cand.oppositePlanes
+          .map(
+            (p) =>
+              `<option value="${p.partnerId}" ${p.partnerId === picked.partnerId ? 'selected' : ''}>${escapeHtml(p.partnerName)} (${formatDinDecimal(p.nominalMm, 2)} mm)</option>`,
+          )
+          .join('')
+        + `</select></div>`;
+    }
+
+    const prefix =
+      cand.kind === 'cylinder_diameter' ? '⌀' : cand.kind === 'sphere_diameter' ? 'S⌀' : '';
+    const kindLbl =
+      cand.kind === 'cylinder_diameter'
+        ? cand.isInternal
+          ? 'Innenzylinder (Bohrung)'
+          : 'Außenzylinder (Welle/Zapfen)'
+        : cand.kind === 'sphere_diameter'
+          ? 'Kugel'
+          : 'Paralleles Ebenenpaar';
+
+    const hi = Math.max(this.editorSizeUpperMm, this.editorSizeLowerMm);
+    const lo = Math.min(this.editorSizeUpperMm, this.editorSizeLowerMm);
+    const tolBand = hi - lo;
+    const minLim = nominalMm + lo;
+    const maxLim = nominalMm + hi;
+
+    const existing = this.sizeTolerances.find((s) => {
+      if (s.kind !== cand.kind || s.operator !== 'LP') return false;
+      if (cand.kind === 'parallel_planes') {
+        return (
+          (s.targetId === cand.targetId && s.secondaryTargetId === partnerId)
+          || (s.targetId === partnerId && s.secondaryTargetId === cand.targetId)
+        );
+      }
+      return s.targetId === cand.targetId;
+    });
+
+    const opMeta = SIZE_OPERATOR_META.LP;
+    pane.innerHTML = `<div class="size-info-card">`
+      + `<div class="size-info-top">`
+      + `<span class="size-info-nom">${prefix}${formatDinDecimal(nominalMm, 2)} mm</span>`
+      + `<span class="size-op-badge" title="${escapeHtml(`${opMeta.nameDe} (${opMeta.dinRef}): ${opMeta.description}`)}">${opMeta.symbol} Zweipunktmaß</span>`
+      + `</div>`
+      + `<div class="size-info-sub">${escapeHtml(kindLbl)} · ${escapeHtml(cand.targetId)}${partnerId ? ` ↔ ${escapeHtml(partnerId)}` : ''}</div>`
+      + `</div>`
+      + partnerSelectHtml
+      + `<div class="size-dev-grid">`
+      + `<div class="form-row">`
+      + `<label class="form-label" for="size-upper"><span>Oberes Abmaß ES</span></label>`
+      + `<input type="number" id="size-upper" class="form-input form-input-mono" min="-2" max="2" step="0.005" value="${this.editorSizeUpperMm.toFixed(3)}" />`
+      + `</div>`
+      + `<div class="form-row">`
+      + `<label class="form-label" for="size-lower"><span>Unteres Abmaß EI</span></label>`
+      + `<input type="number" id="size-lower" class="form-input form-input-mono" min="-2" max="2" step="0.005" value="${this.editorSizeLowerMm.toFixed(3)}" />`
+      + `</div>`
+      + `</div>`
+      + `<div class="size-limits-preview">`
+      + `<span>${prefix}${formatDinDecimal(minLim, 3)} … ${formatDinDecimal(maxLim, 3)} mm</span>`
+      + `<span>T = ${formatUm(tolBand)}</span>`
+      + `</div>`
+      + `<div class="preset-row">`
+      + SIZE_DEVIATION_PRESETS.map(
+        (p, idx) =>
+          `<button type="button" class="preset-btn" data-size-preset="${idx}" title="${escapeHtml(p.hint)}">${escapeHtml(p.label)}</button>`,
+      ).join('')
+      + `</div>`
+      + `<button type="button" id="btn-add-size-tol" class="btn btn-size-primary" ${tolBand <= 1e-6 ? 'disabled' : ''}>`
+      + `${existing ? '✓ Größenmaß (LP) aktualisieren' : '+ Größenmaß (LP) hinzufügen'}`
+      + `</button>`;
+
+    pane.querySelector<HTMLSelectElement>('#size-partner-sel')?.addEventListener('change', (e) => {
+      this.editorSizePartnerId = (e.target as HTMLSelectElement).value;
+      this.renderSizeEditorControls();
+    });
+
+    const upperInp = pane.querySelector<HTMLInputElement>('#size-upper');
+    const lowerInp = pane.querySelector<HTMLInputElement>('#size-lower');
+    const syncDevInputs = () => {
+      const u = Number(upperInp?.value);
+      const l = Number(lowerInp?.value);
+      if (Number.isFinite(u)) this.editorSizeUpperMm = u;
+      if (Number.isFinite(l)) this.editorSizeLowerMm = l;
+      const preview = pane.querySelector<HTMLElement>('.size-limits-preview');
+      const addBtn = pane.querySelector<HTMLButtonElement>('#btn-add-size-tol');
+      const hi2 = Math.max(this.editorSizeUpperMm, this.editorSizeLowerMm);
+      const lo2 = Math.min(this.editorSizeUpperMm, this.editorSizeLowerMm);
+      const band2 = hi2 - lo2;
+      if (preview) {
+        preview.innerHTML = `<span>${prefix}${formatDinDecimal(nominalMm + lo2, 3)} … ${formatDinDecimal(nominalMm + hi2, 3)} mm</span>`
+          + `<span>T = ${formatUm(band2)}</span>`;
+      }
+      if (addBtn) addBtn.disabled = band2 <= 1e-6;
+    };
+    upperInp?.addEventListener('input', syncDevInputs);
+    lowerInp?.addEventListener('input', syncDevInputs);
+
+    pane.querySelectorAll<HTMLButtonElement>('[data-size-preset]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const preset = SIZE_DEVIATION_PRESETS[Number(btn.dataset.sizePreset)];
+        if (!preset) return;
+        this.editorSizeUpperMm = preset.upperMm;
+        this.editorSizeLowerMm = preset.lowerMm;
+        this.renderSizeEditorControls();
+      });
+    });
+
+    pane.querySelector<HTMLButtonElement>('#btn-add-size-tol')?.addEventListener('click', () => {
+      const hiVal = Math.max(this.editorSizeUpperMm, this.editorSizeLowerMm);
+      const loVal = Math.min(this.editorSizeUpperMm, this.editorSizeLowerMm);
+      if (hiVal - loVal <= 1e-6) {
+        this.showToast('Oberes Abmaß ES muss größer als unteres Abmaß EI sein.');
+        return;
+      }
+      const { spec, updated } = this.upsertSizeTolInternal(
+        cand.targetId,
+        cand.kind!,
+        nominalMm,
+        hiVal,
+        loVal,
+        partnerId,
+      );
+      this.showToast(
+        updated
+          ? `Größenmaß ${formatSizeSpecLabel(spec)} aktualisiert.`
+          : `Größenmaß ${formatSizeSpecLabel(spec)} auf ${cand.targetId}${partnerId ? ` ↔ ${partnerId}` : ''} hinzugefügt.`,
+      );
+      this.refreshAll(true);
+    });
+  }
+
+  /* ==================== RENDER: ACTIVE TOLERANCES (INLINE EDITABLE DIN FCFs & LP SIZE) ==================== */
+  private updateLiveSizeReadouts(): void {
+    const tel = this.viewport.getTelemetry();
+    const bySpec = new Map(tel.sizeMeasurements.map((m) => [m.specId, m]));
+    for (const spec of this.sizeTolerances) {
+      const node = document.querySelector<HTMLElement>(
+        `[data-size-row="${spec.id}"] .size-live-readout`,
+      );
+      if (!node) continue;
+      const meas = bySpec.get(spec.id);
+      if (meas) {
+        node.className = `size-live-readout ${meas.inTolerance ? 'ok' : 'fail'}`;
+        node.title = `Zulässiges Grenzmaß: ${formatDinDecimal(meas.lowerLimitMm, 3)} … ${formatDinDecimal(meas.upperLimitMm, 3)} mm`;
+        node.textContent =
+          `LP: ${formatDinDecimal(meas.minSizeMm, 3)} … ${formatDinDecimal(meas.maxSizeMm, 3)} mm `
+          + `${meas.inTolerance ? '✓' : '✗'}`;
+      }
+    }
+  }
+
   private renderToleranceList(): void {
     const listEl = this.el<HTMLElement>('tol-list');
-    this.el<HTMLElement>('tol-count').textContent = String(this.tolerances.length);
+    const totalCount = this.tolerances.length + this.sizeTolerances.length;
+    this.el<HTMLElement>('tol-count').textContent = String(totalCount);
 
-    if (this.tolerances.length === 0) {
+    if (totalCount === 0) {
       listEl.innerHTML = `<div style="color:var(--text-muted); font-size:11.5px; padding:4px 0;">Noch keine Toleranzen definiert. Rechtsklick auf eine 3D-Fläche oder über den Editor oben hinzufügen.</div>`;
       return;
     }
 
-    listEl.innerHTML = this.tolerances
+    const tel = this.viewport.getTelemetry();
+    const measBySpec = new Map(tel.sizeMeasurements.map((m) => [m.specId, m]));
+
+    const gdtRowsHtml = this.tolerances
       .map((tol) => {
         const feat = this.model.features.find((f) => f.id === tol.targetId);
         const issues = validateTolerance(tol, this.model, this.datums, this.tolerances);
@@ -1157,6 +1529,33 @@ export class AppController {
       })
       .join('');
 
+    const sizeRowsHtml = this.sizeTolerances
+      .map((spec) => {
+        const feat = this.model.features.find((f) => f.id === spec.targetId);
+        const partner = spec.secondaryTargetId
+          ? this.model.features.find((f) => f.id === spec.secondaryTargetId)
+          : null;
+        const meas = measBySpec.get(spec.id) ?? null;
+        const label = partner
+          ? `${feat?.id ?? spec.targetId} ↔ ${partner.id}`
+          : (feat?.name ?? spec.targetId);
+        return `<div class="tol-row ${spec.active ? '' : 'inactive'}" data-size-row="${spec.id}">`
+          + `<div class="tol-row-top">`
+          + htmlSizeSpecFrame(spec, meas)
+          + `<div class="tol-row-actions">`
+          + `<button type="button" class="panel-head-btn" data-toggle-size="${spec.id}" title="${spec.active ? 'Ausblenden' : 'Aktivieren'}">${spec.active ? '👁' : '○'}</button>`
+          + `<button type="button" class="panel-head-btn" data-del-size="${spec.id}" title="Größenmaß löschen">×</button>`
+          + `</div></div>`
+          + `<div class="tol-row-meta">`
+          + `<span title="${escapeHtml(label)}">${escapeHtml(label)}</span>`
+          + `<span class="pb-mono">T ${formatUm(spec.upperDevMm - spec.lowerDevMm)}</span>`
+          + `</div>`
+          + `</div>`;
+      })
+      .join('');
+
+    listEl.innerHTML = sizeRowsHtml + gdtRowsHtml;
+
     listEl.querySelectorAll<HTMLButtonElement>('[data-toggle-tol]').forEach((btn) => {
       btn.addEventListener('click', () => {
         const tol = this.tolerances.find((t) => t.id === btn.dataset.toggleTol);
@@ -1174,6 +1573,33 @@ export class AppController {
       });
     });
 
+    listEl.querySelectorAll<HTMLButtonElement>('[data-toggle-size]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const spec = this.sizeTolerances.find((s) => s.id === btn.dataset.toggleSize);
+        if (spec) {
+          spec.active = !spec.active;
+          this.refreshAll(true);
+        }
+      });
+    });
+
+    listEl.querySelectorAll<HTMLButtonElement>('[data-del-size]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        this.sizeTolerances = this.sizeTolerances.filter((s) => s.id !== btn.dataset.delSize);
+        this.refreshAll(true);
+      });
+    });
+
+    // Inline-editable DIN Size callouts!
+    listEl.querySelectorAll<HTMLElement>('.size-spec-callout .size-din-frame').forEach((frame) => {
+      frame.addEventListener('click', (e) => {
+        e.stopPropagation();
+        const wrap = frame.closest<HTMLElement>('[data-size-id]');
+        const sid = wrap?.dataset.sizeId;
+        if (sid) this.openSizeInlinePopover(frame, sid);
+      });
+    });
+
     // Inline-editable FCF cells!
     listEl.querySelectorAll<HTMLButtonElement>('.fcf-cell[data-edit]').forEach((cell) => {
       cell.addEventListener('click', (e) => {
@@ -1183,6 +1609,63 @@ export class AppController {
         this.openInlinePopover(cell, tolId, mode);
       });
     });
+  }
+
+  private openSizeInlinePopover(anchor: HTMLElement, sizeId: string): void {
+    const spec = this.sizeTolerances.find((s) => s.id === sizeId);
+    if (!spec) return;
+    this.closeContextMenu();
+
+    const pop = this.el<HTMLElement>('inline-popover');
+    pop.innerHTML = `<div class="ctx-section-lbl"><span>Größenmaß (${spec.operator}) bearbeiten</span><span>${escapeHtml(spec.targetId)}</span></div>`
+      + `<div class="size-dev-grid">`
+      + `<div class="form-row"><label class="form-label" for="pop-size-up"><span>ES (mm)</span></label>`
+      + `<input type="number" id="pop-size-up" class="form-input form-input-mono" min="-2" max="2" step="0.005" value="${spec.upperDevMm.toFixed(3)}" /></div>`
+      + `<div class="form-row"><label class="form-label" for="pop-size-lo"><span>EI (mm)</span></label>`
+      + `<input type="number" id="pop-size-lo" class="form-input form-input-mono" min="-2" max="2" step="0.005" value="${spec.lowerDevMm.toFixed(3)}" /></div>`
+      + `</div>`
+      + `<div class="preset-row">`
+      + SIZE_DEVIATION_PRESETS.map(
+        (p, idx) =>
+          `<button type="button" class="preset-btn" data-pop-sp="${idx}" title="${escapeHtml(p.hint)}">${escapeHtml(p.label)}</button>`,
+      ).join('')
+      + `</div>`
+      + `<button type="button" id="pop-size-ok" class="btn btn-size-primary">Übernehmen</button>`;
+
+    const applySize = (u: number, l: number) => {
+      if (!Number.isFinite(u) || !Number.isFinite(l)) return;
+      const hi = Math.max(u, l);
+      const lo = Math.min(u, l);
+      if (hi - lo <= 1e-6) {
+        this.showToast('ES muss größer als EI sein.');
+        return;
+      }
+      spec.upperDevMm = hi;
+      spec.lowerDevMm = lo;
+      this.closePopovers();
+      this.refreshAll(true);
+    };
+
+    const upInp = pop.querySelector<HTMLInputElement>('#pop-size-up')!;
+    const loInp = pop.querySelector<HTMLInputElement>('#pop-size-lo')!;
+    pop.querySelector<HTMLButtonElement>('#pop-size-ok')?.addEventListener('click', () =>
+      applySize(Number(upInp.value), Number(loInp.value)),
+    );
+    pop.querySelectorAll<HTMLButtonElement>('[data-pop-sp]').forEach((b) => {
+      b.addEventListener('click', () => {
+        const p = SIZE_DEVIATION_PRESETS[Number(b.dataset.popSp)];
+        if (p) applySize(p.upperMm, p.lowerMm);
+      });
+    });
+
+    pop.classList.add('open');
+    const r = anchor.getBoundingClientRect();
+    const pw = pop.offsetWidth || 270;
+    const ph = pop.offsetHeight || 160;
+    const left = Math.min(window.innerWidth - pw - 10, Math.max(10, r.left));
+    const top = Math.min(window.innerHeight - ph - 10, Math.max(10, r.bottom + 6));
+    pop.style.left = `${left}px`;
+    pop.style.top = `${top}px`;
   }
 
   private openInlinePopover(anchor: HTMLElement, tolId: string, mode: 'type' | 'value' | 'datums'): void {
@@ -1242,14 +1725,16 @@ export class AppController {
       });
       window.setTimeout(() => inp.select(), 10);
     } else {
-      pop.innerHTML = `<div class="ctx-section-lbl">Bezugssystem für ${tol.targetId}</div>`
+      pop.innerHTML = `<div class="ctx-section-lbl"><span>Bezugssystem für ${tol.targetId}</span><span class="ctx-section-hint">${tol.datums.length > 0 ? tol.datums.join(' | ') : 'Reihenfolge = 1→2→3'}</span></div>`
         + `<div class="drf-pick-row">`
         + (['A', 'B', 'C'] as DatumLabel[])
           .map((lbl) => {
             const assigned = !!this.datums[lbl];
-            const active = tol.datums.includes(lbl);
+            const rankIdx = tol.datums.indexOf(lbl);
+            const active = rankIdx >= 0;
             const refLbl = formatDatumRef(lbl, this.datumAssociations);
-            return `<button type="button" class="drf-pick-btn ${active ? 'active' : ''}" data-pop-d="${lbl}" ${assigned ? '' : 'disabled'}>${refLbl}</button>`;
+            const rankSup = active ? `<sup class="drf-rank-sup">${rankIdx + 1}</sup>` : '';
+            return `<button type="button" class="drf-pick-btn ${active ? 'active' : ''}" data-pop-d="${lbl}" ${assigned ? '' : 'disabled'}>${rankSup}${refLbl}</button>`;
           })
           .join('')
         + `</div>`
@@ -1866,15 +2351,17 @@ export class AppController {
                     const assignedInModel = !!this.datums[lbl];
                     const isSelf = this.isDatumOnSameFeature(lbl, activeId);
                     const disabled = !assignedInModel || isSelf;
-                    const active = tol.datums.includes(lbl);
+                    const rankIdx = tol.datums.indexOf(lbl);
+                    const active = rankIdx >= 0;
+                    const rankSup = active ? `<sup class="drf-rank-sup">${rankIdx + 1}</sup>` : '';
                     const tip = !assignedInModel
                       ? `Bezug ${lbl} noch nicht im Modell vergeben`
                       : isSelf
                         ? `Element ist selbst Bezug ${lbl}`
                         : active
-                          ? `Bezug ${formatDatumRef(lbl, this.datumAssociations)} aus Toleranz entfernen`
+                          ? `Bezug ${formatDatumRef(lbl, this.datumAssociations)} (Rang ${rankIdx + 1}) aus Toleranz entfernen`
                           : `Bezug ${formatDatumRef(lbl, this.datumAssociations)} (${this.datums[lbl]}) zuweisen`;
-                    return `<button type="button" class="ctx-mini-drf-btn ${active ? 'active' : ''}" data-ctx-edit-drf="${tol.id}" data-ctx-edit-lbl="${lbl}" ${disabled ? 'disabled' : ''} title="${escapeHtml(tip)}">${lbl}</button>`;
+                    return `<button type="button" class="ctx-mini-drf-btn ${active ? 'active' : ''}" data-ctx-edit-drf="${tol.id}" data-ctx-edit-lbl="${lbl}" ${disabled ? 'disabled' : ''} title="${escapeHtml(tip)}">${rankSup}${lbl}</button>`;
                   })
                   .join('')
                 + `</span>`;
@@ -1916,19 +2403,65 @@ export class AppController {
           const assignedInModel = !!this.datums[lbl];
           const isSelf = this.isDatumOnSameFeature(lbl, activeId);
           const disabled = !assignedInModel || isSelf;
-          const active = !disabled && this.ctxDrf.includes(lbl);
+          const rankIdx = !disabled ? this.ctxDrf.indexOf(lbl) : -1;
+          const active = rankIdx >= 0;
           const refLbl = formatDatumRef(lbl, this.datumAssociations);
+          const rankSup = active ? `<sup class="drf-rank-sup">${rankIdx + 1}</sup>` : '';
           const tip = !assignedInModel
             ? `Bezug ${lbl} ist noch nicht im Modell vergeben`
             : isSelf
               ? `Element ist selbst Bezug ${lbl}`
               : active
-                ? `Bezug ${refLbl} (${this.datums[lbl]}) abwählen`
+                ? `Bezug ${refLbl} (Rang ${rankIdx + 1}) abwählen`
                 : `Bezug ${refLbl} (${this.datums[lbl]}) für neue Lagetoleranz wählen`;
-          return `<button type="button" class="drf-pick-btn ${active ? 'active' : ''}" data-ctx-drf="${lbl}" ${disabled ? 'disabled' : ''} title="${escapeHtml(tip)}">${refLbl}</button>`;
+          return `<button type="button" class="drf-pick-btn ${active ? 'active' : ''}" data-ctx-drf="${lbl}" ${disabled ? 'disabled' : ''} title="${escapeHtml(tip)}">${rankSup}${refLbl}</button>`;
         })
         .join('')
       + `</div>`;
+
+    // ISO 14405-1 Linear Size (LP) section for eligible Features of Size
+    const sizeCand = detectSizeFeatureCandidate(activeId, this.model);
+    const existingSize =
+      sizeCand.eligible && sizeCand.kind
+        ? this.sizeTolerances.find((s) =>
+            s.kind === sizeCand.kind
+            && s.operator === 'LP'
+            && (s.targetId === sizeCand.targetId || s.secondaryTargetId === sizeCand.targetId),
+          ) ?? null
+        : null;
+    let ctxSizeHtml = '';
+    if (sizeCand.eligible && sizeCand.kind && sizeCand.nominalMm !== undefined) {
+      const prefix =
+        sizeCand.kind === 'cylinder_diameter' ? '⌀' : sizeCand.kind === 'sphere_diameter' ? 'S⌀' : '';
+      const defPartner = sizeCand.oppositePlanes?.[0];
+      const nomShow = existingSize?.nominalMm ?? defPartner?.nominalMm ?? sizeCand.nominalMm;
+      const upShow = existingSize?.upperDevMm ?? this.editorSizeUpperMm;
+      const loShow = existingSize?.lowerDevMm ?? this.editorSizeLowerMm;
+      const previewSpec: SizeToleranceSpec = existingSize ?? {
+        id: 'preview',
+        targetId: sizeCand.targetId,
+        secondaryTargetId: defPartner?.partnerId,
+        kind: sizeCand.kind,
+        operator: 'LP',
+        nominalMm: nomShow,
+        upperDevMm: Math.max(upShow, loShow),
+        lowerDevMm: Math.min(upShow, loShow),
+        active: true,
+      };
+      ctxSizeHtml = `<div class="ctx-section-lbl"><span>Größenmaß (ISO 14405-1)</span><span class="ctx-section-hint">${prefix}${formatDinDecimal(nomShow, 2)} mm</span></div>`
+        + `<div class="ctx-size-box">`
+        + `<button type="button" class="btn btn-sm ctx-size-toggle ${existingSize ? 'assigned' : ''}" id="ctx-size-toggle" title="${existingSize ? 'Größenmaß (LP) entfernen' : 'Lokales Zweipunktmaß (LP) zuweisen'}">`
+        + `<span>📏 ${escapeHtml(formatSizeSpecLabel(previewSpec))}</span>`
+        + `<span>${existingSize ? '✓ Aktiv' : '+ Anlegen'}</span>`
+        + `</button>`
+        + (existingSize
+          ? `<div class="ctx-size-inputs">`
+            + `<label>ES <input type="number" id="ctx-size-up" min="-2" max="2" step="0.005" value="${existingSize.upperDevMm.toFixed(3)}" /></label>`
+            + `<label>EI <input type="number" id="ctx-size-lo" min="-2" max="2" step="0.005" value="${existingSize.lowerDevMm.toFixed(3)}" /></label>`
+            + `</div>`
+          : '')
+        + `</div>`;
+    }
 
     const tolBtns = `<div class="ctx-section-lbl"><span>Toleranzen (Klick = An / Aus)</span><span class="ctx-section-hint">kontextsensitiv</span></div>`
       + `<div class="tol-type-grid">`
@@ -1957,6 +2490,7 @@ export class AppController {
       + `</div>`
       + depthPills
       + datumBtns
+      + ctxSizeHtml
       + activeTolsHtml
       + presetBtns
       + ctxDrfRow
@@ -2011,6 +2545,43 @@ export class AppController {
         this.renderContextMenu();
       });
     });
+
+    // Context-menu ISO 14405-1 Size (LP) toggle & inline ES/EI inputs
+    menu.querySelector('#ctx-size-toggle')?.addEventListener('click', () => {
+      if (existingSize) {
+        this.sizeTolerances = this.sizeTolerances.filter((s) => s.id !== existingSize.id);
+        this.showToast(`Größenmaß (LP) von ${sizeCand.targetId} entfernt.`);
+      } else if (sizeCand.eligible && sizeCand.kind && sizeCand.nominalMm !== undefined) {
+        const partner = sizeCand.oppositePlanes?.[0];
+        const nomVal = partner?.nominalMm ?? sizeCand.nominalMm;
+        const { spec } = this.upsertSizeTolInternal(
+          sizeCand.targetId,
+          sizeCand.kind,
+          nomVal,
+          this.editorSizeUpperMm,
+          this.editorSizeLowerMm,
+          partner?.partnerId,
+        );
+        this.showToast(`Größenmaß ${formatSizeSpecLabel(spec)} zugewiesen.`);
+      }
+      this.refreshAll(true);
+      this.renderContextMenu();
+    });
+
+    const ctxSizeUp = menu.querySelector<HTMLInputElement>('#ctx-size-up');
+    const ctxSizeLo = menu.querySelector<HTMLInputElement>('#ctx-size-lo');
+    const applyCtxSize = () => {
+      if (!existingSize || !ctxSizeUp || !ctxSizeLo) return;
+      const u = Number(ctxSizeUp.value);
+      const l = Number(ctxSizeLo.value);
+      if (Number.isFinite(u) && Number.isFinite(l) && Math.abs(u - l) > 1e-6) {
+        existingSize.upperDevMm = Math.max(u, l);
+        existingSize.lowerDevMm = Math.min(u, l);
+        this.refreshAll(true);
+      }
+    };
+    ctxSizeUp?.addEventListener('change', applyCtxSize);
+    ctxSizeLo?.addEventListener('change', applyCtxSize);
 
     // Inline editing of already-assigned tolerances on this element
     menu.querySelectorAll<HTMLInputElement>('[data-ctx-edit-val]').forEach((inp) => {
@@ -2373,7 +2944,7 @@ export class AppController {
     const currentDisplayName = activeProj?.name ?? this.model.name.replace(/\.(step|stp)$/i, '');
 
     const activeHtml = `<div class="proj-active-box">`
-      + `<div class="form-label"><span>Aktives Modell ${activeProj ? '(gespeichertes Projekt)' : '(Referenzmodell)'}</span><span>${this.model.partNames.length} Bauteil(e) · ${this.tolerances.length} Tol.</span></div>`
+      + `<div class="form-label"><span>Aktives Modell ${activeProj ? '(gespeichertes Projekt)' : '(Referenzmodell)'}</span><span>${this.model.partNames.length} Bauteil(e) · ${this.tolerances.length + this.sizeTolerances.length} Tol.</span></div>`
       + `<div class="proj-row-flex">`
       + `<input type="text" id="proj-active-name" class="form-input" value="${escapeHtml(currentDisplayName)}" placeholder="Projektname…" />`
       + (activeProj
@@ -2404,10 +2975,11 @@ export class AppController {
           .map((p) => {
             const isAct = p.id === this.activeProjectId;
             const faceCnt = p.model.features.filter((f) => !f.derived).length;
+            const tolCnt = p.tolerances.length + (p.sizeTolerances?.length ?? 0);
             return `<div class="proj-item ${isAct ? 'active' : ''}">`
               + `<div class="proj-item-info">`
               + `<div class="proj-item-name" title="${escapeHtml(p.name)}">${isAct ? '● ' : ''}${escapeHtml(p.name)}</div>`
-              + `<div class="proj-item-meta">${p.model.partNames.length} Teil(e) · ${faceCnt} Flächen · ${p.tolerances.length} Tol. · ${fmtDate(p.updatedAt)}</div>`
+              + `<div class="proj-item-meta">${p.model.partNames.length} Teil(e) · ${faceCnt} Flächen · ${tolCnt} Tol. · ${fmtDate(p.updatedAt)}</div>`
               + `</div>`
               + `<div class="proj-item-actions">`
               + (isAct ? '' : `<button type="button" class="btn btn-sm btn-primary" data-proj-open="${p.id}">Öffnen</button>`)
@@ -2533,6 +3105,8 @@ export class AppController {
         datums: this.datums,
         datumAssociations: this.datumAssociations,
         tolerances: this.tolerances,
+        sizeTolerances: this.sizeTolerances,
+        activeDrfSeqKey: this.activeDrfSeqKey,
         deformState: this.deform,
         selectedId: this.selectedId,
         activeEnvelopeTargetId: this.envelopeTargetOverride,
@@ -2709,7 +3283,12 @@ export class AppController {
       }
       this.deform.playing = !this.deform.playing;
       syncPlayBtn();
-      if (this.deform.playing && !this.tolerances.some((t) => t.active) && (this.deform.generalDevMm ?? 0.06) <= 1e-6) {
+      if (
+        this.deform.playing
+        && !this.tolerances.some((t) => t.active)
+        && !this.sizeTolerances.some((s) => s.active)
+        && (this.deform.generalDevMm ?? 0.06) <= 1e-6
+      ) {
         this.showToast('Keine aktive Toleranz & Allgemeinabweichung = 0 – bitte Toleranz zuweisen oder Allgemeinabweichung erhöhen.');
       }
       this.refreshAll(true);
@@ -2806,6 +3385,15 @@ export class AppController {
   }
 
   private bindEditor(): void {
+    document.querySelectorAll<HTMLButtonElement>('[data-editor-tab]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const next = btn.dataset.editorTab as 'gdt' | 'size';
+        if (next === this.editorTab) return;
+        this.editorTab = next;
+        this.renderEditorControls();
+      });
+    });
+
     const targetSel = this.el<HTMLSelectElement>('tol-target');
     targetSel.addEventListener('change', () => {
       this.selectedId = targetSel.value;
@@ -2923,7 +3511,12 @@ export class AppController {
     document.addEventListener('pointerdown', (e) => {
       const target = e.target as HTMLElement | null;
       if (!target) return;
-      if (!target.closest('#ctx-menu') && !target.closest('#inline-popover') && !target.closest('.fcf-cell')) {
+      if (
+        !target.closest('#ctx-menu')
+        && !target.closest('#inline-popover')
+        && !target.closest('.fcf-cell')
+        && !target.closest('.size-din-frame')
+      ) {
         this.closePopovers();
       }
     });
@@ -2966,6 +3559,8 @@ export class AppController {
           datums: this.datums,
           datumAssociations: this.datumAssociations,
           tolerances: this.tolerances,
+          sizeTolerances: this.sizeTolerances,
+          activeDrfSeqKey: this.activeDrfSeqKey,
           deformState: this.deform,
           selectedId: this.selectedId,
           activeEnvelopeTargetId: this.envelopeTargetOverride,
@@ -2979,6 +3574,7 @@ export class AppController {
         if (now - this.lastAssocUiUpdate >= 120) {
           this.lastAssocUiUpdate = now;
           this.renderAssocSummary();
+          this.updateLiveSizeReadouts();
         }
       }
     };

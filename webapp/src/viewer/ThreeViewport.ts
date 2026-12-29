@@ -25,6 +25,7 @@ import {
   resolveToleranceZoneFrame,
   type ConeShellSegment,
 } from '../gdt/kinematics';
+import { formatSizeSpecLabel, measureTwoPointSize } from '../gdt/sizeTolerance';
 import {
   createDefaultDatumAssociations,
   type AssemblyChainReport,
@@ -40,6 +41,8 @@ import {
   type DeformState,
   type PartDisplayMode,
   type SdtReport,
+  type SizeMeasurementResult,
+  type SizeToleranceSpec,
   type ToleranceSpec,
 } from '../gdt/types';
 
@@ -242,6 +245,7 @@ export class ThreeViewport {
   private zoneGroup = new THREE.Group();
   private combinedGroup = new THREE.Group();
   private assocDatumGroup = new THREE.Group();
+  private sizeGroup = new THREE.Group();
   private mateGroup = new THREE.Group();
   private probeGroup = new THREE.Group();
 
@@ -272,6 +276,8 @@ export class ThreeViewport {
   private datums: DatumMap = { A: null, B: null, C: null };
   private datumAssociations: DatumAssociationMap = createDefaultDatumAssociations();
   private tolerances: ToleranceSpec[] = [];
+  private sizeTolerances: SizeToleranceSpec[] = [];
+  private activeDrfSeqKey: string | null = null;
   private deformState: DeformState | null = null;
   private selectedId: string | null = null;
   private hoveredId: string | null = null;
@@ -292,8 +298,11 @@ export class ThreeViewport {
   // Cached computed overlays for HUD & status readout
   private lastEnvelope: CombinedEnvelope | null = null;
   private lastAssocDrf: AssocDrfContext | null = null;
+  private lastDisplayedAssocDrf: AssocDrfContext | null = null;
+  private lastDisplayedDrfSeqKey: string | null = null;
   private lastAssocPlanes: AssociatedPlaneDatum[] = [];
   private lastAssocAxes: AssociatedAxisDatum[] = [];
+  private lastSizeMeasurements: SizeMeasurementResult[] = [];
   private lastDeformMaxUtil = 0;
 
   private width = 800;
@@ -365,6 +374,7 @@ export class ThreeViewport {
     this.scene.add(this.zoneGroup);
     this.scene.add(this.combinedGroup);
     this.scene.add(this.assocDatumGroup);
+    this.scene.add(this.sizeGroup);
     this.scene.add(this.mateGroup);
     this.scene.add(this.probeGroup);
 
@@ -529,6 +539,8 @@ export class ThreeViewport {
     datums: DatumMap;
     datumAssociations?: DatumAssociationMap;
     tolerances: ToleranceSpec[];
+    sizeTolerances?: SizeToleranceSpec[];
+    activeDrfSeqKey?: string | null;
     deformState: DeformState;
     selectedId: string | null;
     dropTargetId?: string | null;
@@ -544,6 +556,12 @@ export class ThreeViewport {
       this.datumAssociations = { ...params.datumAssociations };
     }
     this.tolerances = params.tolerances;
+    if (params.sizeTolerances !== undefined) {
+      this.sizeTolerances = params.sizeTolerances;
+    }
+    if (params.activeDrfSeqKey !== undefined) {
+      this.activeDrfSeqKey = params.activeDrfSeqKey;
+    }
     this.deformState = params.deformState;
     this.selectedId = params.selectedId;
     if (params.dropTargetId !== undefined) this.dropTargetId = params.dropTargetId;
@@ -578,12 +596,20 @@ export class ThreeViewport {
     assocPlanes: AssociatedPlaneDatum[];
     assocAxes: AssociatedAxisDatum[];
     envelope: CombinedEnvelope | null;
+    sizeMeasurements: SizeMeasurementResult[];
+    assocDrf: AssocDrfContext | null;
+    displayedAssocDrf: AssocDrfContext | null;
+    displayedDrfSeqKey: string | null;
   } {
     return {
       maxUtilPct: Math.round(this.lastDeformMaxUtil * 100),
       assocPlanes: this.lastAssocPlanes,
       assocAxes: this.lastAssocAxes,
       envelope: this.lastEnvelope,
+      sizeMeasurements: this.lastSizeMeasurements,
+      assocDrf: this.lastAssocDrf,
+      displayedAssocDrf: this.lastDisplayedAssocDrf,
+      displayedDrfSeqKey: this.lastDisplayedDrfSeqKey,
     };
   }
 
@@ -980,9 +1006,8 @@ export class ThreeViewport {
     let maxUtil = 0;
 
     // =========================================================================
-    // STAGE 1: Compute live DIN EN ISO 5459 Associated Datum System (A -> B -> C)
-    // FIRST, so all datum-referenced 3D zones and deformed target features couple
-    // directly to the live tilted Prüfplatte A / shifted Bezugsachse B / DRF!
+    // STAGE 1: Compute live DIN EN ISO 5459 Associated Datum Systems (global A->B->C
+    // AND per-specification DRFs for every unique datum sequence in active tolerances!)
     // =========================================================================
     const assoc = computeAllAssociatedDatums(
       this.model,
@@ -991,20 +1016,24 @@ export class ThreeViewport {
       state,
       visScale,
       this.datumAssociations,
+      this.sizeTolerances,
     );
     this.lastAssocDrf = assoc;
-    this.lastAssocPlanes = assoc.planes;
-    this.lastAssocAxes = assoc.axes;
 
     // =========================================================================
     // STAGE 2A: Deform ALL selectable faces (untoleranced -> free deviation;
-    // toleranced -> strictly inside floating form or DRF-coupled moving zone!)
+    // toleranced -> strictly inside floating form, LP size, or DRF-coupled zone!)
     // =========================================================================
     const floatingFrames = new Map<string, { origin?: Vec3; axis?: Vec3 }>();
+    const deformedPosMap = new Map<string, Float32Array>();
+    const effVisScaleMap = new Map<string, number>();
+    const meanRadiusShifts = new Map<string, number>();
+    const meanNormalShifts = new Map<string, number>();
+
     for (const entry of this.faceEntries) {
       if (this.getPartMode(entry.feat.partName) === 'hidden') continue;
       const lim = state.enabled
-        ? getFeatureLimits(entry.feat, this.model, this.tolerances, state, this.datums)
+        ? getFeatureLimits(entry.feat, this.model, this.tolerances, state, this.datums, this.sizeTolerances)
         : null;
       const shouldDeform = !!lim?.hasAny;
       if (!shouldDeform && !entry.isDeformed) continue;
@@ -1020,12 +1049,17 @@ export class ThreeViewport {
           visScale,
           assoc,
           this.datums,
+          this.sizeTolerances,
         );
         if (!def.isFreeDeform && def.utilizationRatio > maxUtil) {
           maxUtil = def.utilizationRatio;
         }
         posArr.set(def.positions);
         entry.isDeformed = true;
+        deformedPosMap.set(entry.feat.id, def.positions);
+        effVisScaleMap.set(entry.feat.id, def.effectiveVisualScale ?? visScale);
+        if (def.meanRadiusShiftMm) meanRadiusShifts.set(entry.feat.id, def.meanRadiusShiftMm);
+        if (def.meanNormalShiftMm) meanNormalShifts.set(entry.feat.id, def.meanNormalShiftMm);
         if (def.floatingOrigin || def.floatingAxis) {
           floatingFrames.set(entry.feat.id, {
             origin: def.floatingOrigin,
@@ -1206,8 +1240,15 @@ export class ThreeViewport {
             state.enabled ? assoc : null,
             state.enabled ? floatingFrames.get(feat.id) : null,
           );
+          const effS = effVisScaleMap.get(feat.id) ?? visScale;
+          const isOriPlane =
+            tol.type === 'parallelism' || tol.type === 'perpendicularity' || tol.type === 'angularity';
+          const shiftMm = state.enabled && isOriPlane ? (meanNormalShifts.get(feat.id) ?? 0) : 0;
+          const planeOrigin =
+            Math.abs(shiftMm) > 1e-9 ? vAdd(zf.origin, vScale(zf.axis, shiftMm * effS)) : zf.origin;
+          const planeHalfVis = Math.max(0.15, 0.5 * tol.valueMm * effS);
           for (const sign of [-1, 1]) {
-            const center = vAdd(zf.origin, vScale(zf.axis, sign * halfVisual));
+            const center = vAdd(planeOrigin, vScale(zf.axis, sign * planeHalfVis));
             this.addPlaneZonePlate(
               this.zoneGroup,
               feat,
@@ -1224,7 +1265,10 @@ export class ThreeViewport {
             );
           }
         } else if (feat.type === 'cylinder' && tol.type === 'cylindricity') {
-          const R = feat.radius ?? 10;
+          const effS = effVisScaleMap.get(feat.id) ?? visScale;
+          const meanShiftVis = state.enabled ? (meanRadiusShifts.get(feat.id) ?? 0) * effS : 0;
+          const R = Math.max(0.5, (feat.radius ?? 10) + meanShiftVis);
+          const cylHalfVis = Math.max(0.15, 0.5 * tol.valueMm * effS);
           const len = Math.max(1, feat.axialMax - feat.axialMin);
           const halfLen = 0.5 * len;
           const zf = resolveToleranceZoneFrame(
@@ -1237,7 +1281,7 @@ export class ThreeViewport {
           );
           const mid = vAdd(zf.origin, partOff);
           const orient = buildOrientationMatrix(zf.axis, mid);
-          for (const rr of [Math.max(0.4, R - halfVisual), R + halfVisual]) {
+          for (const rr of [Math.max(0.4, R - cylHalfVis), R + cylHalfVis]) {
             const cGeo = new THREE.CylinderGeometry(rr, rr, len, 40, 1, true);
             const cMat = new THREE.MeshBasicMaterial({
               color: col,
@@ -1451,12 +1495,14 @@ export class ThreeViewport {
             }
           } else if (targetGeomFeat.type === 'cylinder') {
             // Coaxial cylindrical surface envelope (e.g. pure Cylindricity)
-            const R = targetGeomFeat.radius ?? 10;
+            const effS = effVisScaleMap.get(targetGeomFeat.id) ?? visScale;
+            const meanShiftVis = state.enabled ? (meanRadiusShifts.get(targetGeomFeat.id) ?? 0) * effS : 0;
+            const R = Math.max(0.5, (targetGeomFeat.radius ?? 10) + meanShiftVis);
             const len = Math.max(1, targetGeomFeat.axialMax - targetGeomFeat.axialMin);
             const halfLen = 0.5 * len;
             const mid = vAdd(envZf.origin, partOff);
             const orient = buildOrientationMatrix(envZf.axis, mid);
-            const halfV = Math.max(0.22, env.maxHalfWidthMm * visScale);
+            const halfV = Math.max(0.22, env.maxHalfWidthMm * effS);
             for (const rr of [Math.max(0.4, R - halfV), R + halfV]) {
               const cGeo = new THREE.CylinderGeometry(rr, rr, len, 40, 1, true);
               const cMesh = new THREE.Mesh(
@@ -1476,9 +1522,13 @@ export class ThreeViewport {
               this.addContourRing(this.combinedGroup, vAdd(mid, vScale(envZf.axis, halfLen)), envZf.axis, rr, envEdgeCol, true);
             }
           } else {
-            const halfV = Math.max(0.22, env.maxHalfWidthMm * visScale);
+            const effS = effVisScaleMap.get(targetGeomFeat.id) ?? visScale;
+            const shiftMm = state.enabled && envKind === 'orientation' ? (meanNormalShifts.get(targetGeomFeat.id) ?? 0) : 0;
+            const envPlaneOrigin =
+              Math.abs(shiftMm) > 1e-9 ? vAdd(envZf.origin, vScale(envZf.axis, shiftMm * effS)) : envZf.origin;
+            const halfV = Math.max(0.22, env.maxHalfWidthMm * effS);
             for (const sign of [-1, 1]) {
-              const center = vAdd(envZf.origin, vScale(envZf.axis, sign * halfV));
+              const center = vAdd(envPlaneOrigin, vScale(envZf.axis, sign * halfV));
               this.addPlaneZonePlate(
                 this.combinedGroup,
                 targetGeomFeat,
@@ -1526,8 +1576,39 @@ export class ThreeViewport {
     }
 
     // =========================================================================
-    // STAGE 2E: Render DIN EN ISO 5459 Associated Datum Planes & Axes (◫ Bezugs-Ersatz)
+    // STAGE 2E: Render DIN EN ISO 5459 Associated Datum Planes & Axes (Per-Spec DRF!)
     // =========================================================================
+    let displayAssoc: AssocDrfContext = assoc;
+    let displaySeqKey: string | null = assoc.sequence && assoc.sequence.length > 0 ? assoc.sequence.join('|') : null;
+    if (this.activeDrfSeqKey && this.activeDrfSeqKey !== '__global__' && assoc.bySequence?.[this.activeDrfSeqKey]) {
+      displayAssoc = assoc.bySequence[this.activeDrfSeqKey];
+      displaySeqKey = this.activeDrfSeqKey;
+    } else if (this.activeDrfSeqKey === null && this.selectedId) {
+      // Auto mode: if selected feature (or its axis/parent) has an active datum-referenced tolerance,
+      // display THAT specification's independent ISO 5459 Datum Reference Frame!
+      const selFeat = this.model.features.find((f) => f.id === this.selectedId);
+      const relatedIds = new Set<string>([this.selectedId]);
+      if (selFeat?.type === 'axis' && selFeat.parentId) relatedIds.add(selFeat.parentId);
+      if (selFeat && (selFeat.type === 'cylinder' || selFeat.type === 'cone')) {
+        const ax = this.model.features.find((f) => f.type === 'axis' && f.parentId === selFeat.id);
+        if (ax) relatedIds.add(ax.id);
+      }
+      const selTol = this.tolerances.find(
+        (t) => t.active && relatedIds.has(t.targetId) && t.datums.length > 0,
+      );
+      if (selTol) {
+        const seqKey = selTol.datums.filter((d) => !!this.datums[d]).join('|');
+        if (seqKey && assoc.bySequence?.[seqKey]) {
+          displayAssoc = assoc.bySequence[seqKey];
+          displaySeqKey = seqKey;
+        }
+      }
+    }
+    this.lastDisplayedAssocDrf = displayAssoc;
+    this.lastDisplayedDrfSeqKey = displaySeqKey;
+    this.lastAssocPlanes = displayAssoc.planes;
+    this.lastAssocAxes = displayAssoc.axes;
+
     disposeGroup(this.assocDatumGroup);
     if (state.showAssocDatums) {
       const extPlateCol = new THREE.Color(0x10b981);
@@ -1536,7 +1617,7 @@ export class ThreeViewport {
       const gmGridCol = new THREE.Color(0x22d3ee);
       const peakCol = new THREE.Color(0xfbbf24);
 
-      for (const ap of assoc.planes) {
+      for (const ap of displayAssoc.planes) {
         const datumFeat = this.model.features.find((f) => f.id === ap.featId);
         if (datumFeat && this.getPartMode(datumFeat.partName) === 'hidden') continue;
         const partOff = datumFeat ? this.getPartOffset(datumFeat.partName) : ([0, 0, 0] as Vec3);
@@ -1645,7 +1726,7 @@ export class ThreeViewport {
         }
       }
 
-      for (const aa of assoc.axes) {
+      for (const aa of displayAssoc.axes) {
         const datumFeat = this.model.features.find((f) => f.id === aa.featId);
         if (datumFeat && this.getPartMode(datumFeat.partName) === 'hidden') continue;
         const partOff = datumFeat ? this.getPartOffset(datumFeat.partName) : ([0, 0, 0] as Vec3);
@@ -1685,6 +1766,96 @@ export class ThreeViewport {
         );
       }
     }
+
+    // =========================================================================
+    // STAGE 2F: DIN EN ISO 14405-1 Local Two-Point Size (LP) Measurement & 3D Calipers
+    // =========================================================================
+    disposeGroup(this.sizeGroup);
+    this.lastSizeMeasurements = [];
+    if (this.sizeTolerances.length > 0) {
+      const refCol = new THREE.Color(0xa855f7);
+      const maxCol = new THREE.Color(0xd946ef);
+      const minCol = new THREE.Color(0xf59e0b);
+      const dotR = Math.max(0.28, this.model.diag * 0.0068) * clamp(state.contactPointScale ?? 1.0, 0.45, 2.0);
+      const sphereGeo = new THREE.SphereGeometry(dotR, 12, 12);
+
+      for (const spec of this.sizeTolerances) {
+        if (!spec.active) continue;
+        const targetFeat = this.model.features.find((f) => f.id === spec.targetId);
+        if (!targetFeat || this.getPartMode(targetFeat.partName) === 'hidden') continue;
+
+        const meas = measureTwoPointSize(spec, this.model, deformedPosMap, effVisScaleMap, visScale);
+        if (!meas) continue;
+        this.lastSizeMeasurements.push(meas);
+
+        if (state.enabled) {
+          const u = meas.inTolerance ? Math.min(0.996, meas.utilizationRatio) : meas.utilizationRatio;
+          if (u > maxUtil) maxUtil = u;
+        }
+
+        if (!state.showZones) continue;
+        const partOff = this.getPartOffset(targetFeat.partName);
+
+        // Subtle dashed violet reference chords showing local two-point probing across the feature
+        const dashUnit = Math.max(0.7, this.model.diag * 0.016);
+        for (const smp of meas.samples) {
+          const a = vAdd(smp.p1, partOff);
+          const b = vAdd(smp.p2, partOff);
+          const ln = new THREE.Line(
+            new THREE.BufferGeometry().setFromPoints([
+              new THREE.Vector3(...a),
+              new THREE.Vector3(...b),
+            ]),
+            new THREE.LineDashedMaterial({
+              color: refCol,
+              dashSize: dashUnit,
+              gapSize: dashUnit * 0.65,
+              transparent: true,
+              opacity: 0.44,
+              depthTest: false,
+            }),
+          );
+          ln.computeLineDistances();
+          ln.renderOrder = 21;
+          this.sizeGroup.add(ln);
+        }
+
+        const drawCaliper = (p1: Vec3, p2: Vec3, col: THREE.Color) => {
+          const a = vAdd(p1, partOff);
+          const b = vAdd(p2, partOff);
+          const ln = new THREE.Line(
+            new THREE.BufferGeometry().setFromPoints([
+              new THREE.Vector3(...a),
+              new THREE.Vector3(...b),
+            ]),
+            new THREE.LineBasicMaterial({
+              color: col,
+              transparent: true,
+              opacity: 0.96,
+              depthTest: false,
+            }),
+          );
+          ln.renderOrder = 24;
+          this.sizeGroup.add(ln);
+
+          const dotMat = new THREE.MeshBasicMaterial({ color: col, depthTest: false });
+          for (const pt of [a, b]) {
+            const sMesh = new THREE.Mesh(sphereGeo.clone(), dotMat);
+            sMesh.position.set(pt[0], pt[1], pt[2]);
+            sMesh.renderOrder = 25;
+            this.sizeGroup.add(sMesh);
+          }
+        };
+
+        // Bold LP_max caliper (magenta) and LP_min caliper (amber)
+        drawCaliper(meas.maxSample.p1, meas.maxSample.p2, maxCol);
+        if (state.enabled || Math.abs(meas.maxSizeMm - meas.minSizeMm) > 1e-6) {
+          drawCaliper(meas.minSample.p1, meas.minSample.p2, minCol);
+        }
+      }
+      sphereGeo.dispose();
+    }
+    this.lastDeformMaxUtil = maxUtil;
 
     // 6. Assembly Mating Contacts & Explode-Lines + Tolerance Chain (⛓ Kontakte)
     disposeGroup(this.mateGroup);
@@ -1955,6 +2126,7 @@ export class ThreeViewport {
     drawOverlayGroup(this.assocDatumGroup, 1.3);
     drawOverlayGroup(this.zoneGroup, 1.35);
     drawOverlayGroup(this.combinedGroup, 1.6);
+    drawOverlayGroup(this.sizeGroup, 1.85);
     drawOverlayGroup(this.mateGroup, 1.7);
     drawOverlayGroup(this.centerlineGroup, 1.8);
     ctx.setLineDash([]);
@@ -2225,6 +2397,94 @@ export class ThreeViewport {
               : '700 11px Inter, system-ui, sans-serif';
           ctx.fillText(cell.text, curX + cell.w * 0.5, cy + 0.5);
           curX += cell.w;
+        }
+        ctx.restore();
+      }
+
+      // 4. DIN EN ISO 14405-1 Linear Size Callouts ((LP) Lokales Zweipunktmaß)
+      const sizeAccent = '#c026d3';
+      for (const spec of this.sizeTolerances) {
+        if (!spec.active) continue;
+        const feat = this.model.features.find((f) => f.id === spec.targetId);
+        if (!feat || this.getPartMode(feat.partName) === 'hidden') continue;
+        const meas = this.lastSizeMeasurements.find((m) => m.specId === spec.id) ?? null;
+
+        let anchor3D: Vec3 = feat.origin;
+        if (meas) {
+          anchor3D = [
+            0.5 * (meas.maxSample.p1[0] + meas.maxSample.p2[0]),
+            0.5 * (meas.maxSample.p1[1] + meas.maxSample.p2[1]),
+            0.5 * (meas.maxSample.p1[2] + meas.maxSample.p2[2]),
+          ];
+          // For cylinders/spheres, anchor directly on one end of the LP_max caliper on the surface rim
+          if (spec.kind === 'cylinder_diameter' || spec.kind === 'sphere_diameter') {
+            anchor3D = meas.maxSample.p1;
+          }
+        }
+        anchor3D = this.shiftPt(anchor3D, feat.partName);
+        const p2 = this.projectToScreen(anchor3D);
+        if (!p2) continue;
+
+        const mainText = formatSizeSpecLabel(spec);
+        const hasLive = !!meas && !!this.deformState?.enabled;
+        const subText = hasLive && meas
+          ? `LP: ${formatDinDecimal(meas.minSizeMm, 3)}…${formatDinDecimal(meas.maxSizeMm, 3)} ${meas.inTolerance ? '✓' : '✗'}`
+          : '';
+
+        ctx.save();
+        ctx.font = '600 11px "JetBrains Mono", ui-monospace, monospace';
+        const wMain = ctx.measureText(mainText).width;
+        ctx.font = '600 10px "JetBrains Mono", ui-monospace, monospace';
+        const wSub = subText ? ctx.measureText(subText).width : 0;
+        const totalW = Math.max(122, Math.ceil(Math.max(wMain, wSub)) + 20);
+        const hBox = hasLive ? 34 : 22;
+
+        const side = p2.x >= this.width * 0.45 ? 1 : -1;
+        const rawX = p2.x + side * (58 + totalW * 0.5);
+        const cx = clamp(rawX, totalW * 0.5 + 12, this.width - totalW * 0.5 - 12);
+        const cy = reserveY(cx, clamp(p2.y - 22, 30, this.height - 44), totalW + 8, hBox + 6);
+        const x0 = cx - totalW * 0.5;
+        const y0 = cy - hBox * 0.5;
+
+        // Leader line & anchor dot
+        ctx.strokeStyle = sizeAccent;
+        ctx.lineWidth = 1.4;
+        ctx.beginPath();
+        ctx.moveTo(p2.x, p2.y);
+        ctx.lineTo(side > 0 ? x0 : x0 + totalW, cy);
+        ctx.stroke();
+
+        ctx.fillStyle = sizeAccent;
+        ctx.beginPath();
+        ctx.arc(p2.x, p2.y, 3.2, 0, Math.PI * 2);
+        ctx.fill();
+
+        // Card container + left accent bar
+        ctx.fillStyle = cardBg;
+        ctx.strokeStyle = borderCol;
+        ctx.lineWidth = 1.25;
+        ctx.fillRect(x0, y0, totalW, hBox);
+        ctx.strokeRect(x0, y0, totalW, hBox);
+
+        ctx.fillStyle = sizeAccent;
+        ctx.fillRect(x0, y0, 3.5, hBox);
+
+        // Main ISO 14405-1 specification text
+        ctx.fillStyle = fg;
+        ctx.font = '600 11px "JetBrains Mono", ui-monospace, monospace';
+        ctx.textAlign = 'left';
+        ctx.textBaseline = 'middle';
+        ctx.fillText(mainText, x0 + 9, hasLive ? y0 + 11 : cy + 0.5);
+
+        // Live measured LP range line
+        if (hasLive && meas) {
+          ctx.fillStyle = meas.inTolerance
+            ? this.isLightTheme
+              ? '#059669'
+              : '#34d399'
+            : '#ef4444';
+          ctx.font = '600 10px "JetBrains Mono", ui-monospace, monospace';
+          ctx.fillText(subText, x0 + 9, y0 + 24.5);
         }
         ctx.restore();
       }
@@ -2606,6 +2866,7 @@ export class ThreeViewport {
     disposeGroup(this.zoneGroup);
     disposeGroup(this.combinedGroup);
     disposeGroup(this.assocDatumGroup);
+    disposeGroup(this.sizeGroup);
     disposeGroup(this.mateGroup);
     disposeGroup(this.probeGroup);
     if (this.renderer) {
