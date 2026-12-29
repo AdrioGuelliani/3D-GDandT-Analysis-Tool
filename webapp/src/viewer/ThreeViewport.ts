@@ -25,7 +25,12 @@ import {
   resolveToleranceZoneFrame,
   type ConeShellSegment,
 } from '../gdt/kinematics';
-import { formatSizeSpecLabel, measureTwoPointSize } from '../gdt/sizeTolerance';
+import {
+  formatSizeLiveSummary,
+  formatSizeSpecLabel,
+  measureSizeTolerance,
+  SIZE_OPERATOR_META,
+} from '../gdt/sizeTolerance';
 import {
   createDefaultDatumAssociations,
   type AssemblyChainReport,
@@ -671,6 +676,7 @@ export class ThreeViewport {
                   visScale,
                   this.lastAssocDrf,
                   this.datums,
+                  this.sizeTolerances,
                 ).point
               : vAdd(feat.origin, vScale(feat.axis, s));
           corePts.push(pt);
@@ -1124,6 +1130,7 @@ export class ThreeViewport {
               visScale,
               assoc,
               this.datums,
+              this.sizeTolerances,
             );
             corePts.push(evalRes.point);
             if (axLim?.hasExplicitTol && evalRes.zoneRadiusMm > 1e-9) {
@@ -1768,7 +1775,7 @@ export class ThreeViewport {
     }
 
     // =========================================================================
-    // STAGE 2F: DIN EN ISO 14405-1 Local Two-Point Size (LP) Measurement & 3D Calipers
+    // STAGE 2F: DIN EN ISO 14405-1 Size Operators (LP / GG / GX / GN / GC / E)
     // =========================================================================
     disposeGroup(this.sizeGroup);
     this.lastSizeMeasurements = [];
@@ -1776,15 +1783,19 @@ export class ThreeViewport {
       const refCol = new THREE.Color(0xa855f7);
       const maxCol = new THREE.Color(0xd946ef);
       const minCol = new THREE.Color(0xf59e0b);
-      const dotR = Math.max(0.28, this.model.diag * 0.0068) * clamp(state.contactPointScale ?? 1.0, 0.45, 2.0);
+      const goldCol = new THREE.Color(0xfbbf24);
+      const dotR =
+        Math.max(0.28, this.model.diag * 0.0068) * clamp(state.contactPointScale ?? 1.0, 0.45, 2.0);
       const sphereGeo = new THREE.SphereGeometry(dotR, 12, 12);
+      const contactGeo = new THREE.SphereGeometry(dotR * 1.08, 14, 14);
+      const upVec = new THREE.Vector3(0, 1, 0);
 
       for (const spec of this.sizeTolerances) {
         if (!spec.active) continue;
         const targetFeat = this.model.features.find((f) => f.id === spec.targetId);
         if (!targetFeat || this.getPartMode(targetFeat.partName) === 'hidden') continue;
 
-        const meas = measureTwoPointSize(spec, this.model, deformedPosMap, effVisScaleMap, visScale);
+        const meas = measureSizeTolerance(spec, this.model, deformedPosMap, effVisScaleMap, visScale);
         if (!meas) continue;
         this.lastSizeMeasurements.push(meas);
 
@@ -1795,30 +1806,6 @@ export class ThreeViewport {
 
         if (!state.showZones) continue;
         const partOff = this.getPartOffset(targetFeat.partName);
-
-        // Subtle dashed violet reference chords showing local two-point probing across the feature
-        const dashUnit = Math.max(0.7, this.model.diag * 0.016);
-        for (const smp of meas.samples) {
-          const a = vAdd(smp.p1, partOff);
-          const b = vAdd(smp.p2, partOff);
-          const ln = new THREE.Line(
-            new THREE.BufferGeometry().setFromPoints([
-              new THREE.Vector3(...a),
-              new THREE.Vector3(...b),
-            ]),
-            new THREE.LineDashedMaterial({
-              color: refCol,
-              dashSize: dashUnit,
-              gapSize: dashUnit * 0.65,
-              transparent: true,
-              opacity: 0.44,
-              depthTest: false,
-            }),
-          );
-          ln.computeLineDistances();
-          ln.renderOrder = 21;
-          this.sizeGroup.add(ln);
-        }
 
         const drawCaliper = (p1: Vec3, p2: Vec3, col: THREE.Color) => {
           const a = vAdd(p1, partOff);
@@ -1847,13 +1834,191 @@ export class ThreeViewport {
           }
         };
 
-        // Bold LP_max caliper (magenta) and LP_min caliper (amber)
-        drawCaliper(meas.maxSample.p1, meas.maxSample.p2, maxCol);
-        if (state.enabled || Math.abs(meas.maxSizeMm - meas.minSizeMm) > 1e-6) {
-          drawCaliper(meas.minSample.p1, meas.minSample.p2, minCol);
+        if (spec.operator === 'LP') {
+          // Subtle dashed violet reference chords showing local two-point probing across the feature
+          const dashUnit = Math.max(0.7, this.model.diag * 0.016);
+          for (const smp of meas.samples) {
+            const a = vAdd(smp.p1, partOff);
+            const b = vAdd(smp.p2, partOff);
+            const ln = new THREE.Line(
+              new THREE.BufferGeometry().setFromPoints([
+                new THREE.Vector3(...a),
+                new THREE.Vector3(...b),
+              ]),
+              new THREE.LineDashedMaterial({
+                color: refCol,
+                dashSize: dashUnit,
+                gapSize: dashUnit * 0.65,
+                transparent: true,
+                opacity: 0.44,
+                depthTest: false,
+              }),
+            );
+            ln.computeLineDistances();
+            ln.renderOrder = 21;
+            this.sizeGroup.add(ln);
+          }
+
+          // Bold LP_max caliper (magenta) and LP_min caliper (amber)
+          drawCaliper(meas.maxSample.p1, meas.maxSample.p2, maxCol);
+          if (state.enabled || Math.abs(meas.maxSizeMm - meas.minSizeMm) > 1e-6) {
+            drawCaliper(meas.minSample.p1, meas.minSample.p2, minCol);
+          }
+          continue;
+        }
+
+        // Global Associated Operators (GG / GX / GN / GC) & Envelope Requirement (E / Taylor Principle)
+        const geom = meas.associatedGeom;
+        if (geom) {
+          const shellHex =
+            spec.operator === 'E'
+              ? meas.envelopeOperator === 'GX'
+                ? 0x10b981
+                : 0xf97316
+              : SIZE_OPERATOR_META[spec.operator].colorHex;
+          const shellCol = new THREE.Color(shellHex);
+          const isDashed = spec.operator === 'GG';
+          const shellOpacity = spec.operator === 'E' ? 0.17 : 0.14;
+
+          if (geom.kind === 'cylinder') {
+            const drawOrig = vAdd(geom.origin, partOff);
+            const axVec = new THREE.Vector3(geom.axis[0], geom.axis[1], geom.axis[2]).normalize();
+            const q = new THREE.Quaternion().setFromUnitVectors(upVec, axVec);
+            const cylMesh = new THREE.Mesh(
+              new THREE.CylinderGeometry(geom.radius, geom.radius, geom.length, 48, 1, true),
+              new THREE.MeshBasicMaterial({
+                color: shellCol,
+                transparent: true,
+                opacity: shellOpacity,
+                side: THREE.DoubleSide,
+                depthWrite: false,
+              }),
+            );
+            cylMesh.position.set(drawOrig[0], drawOrig[1], drawOrig[2]);
+            cylMesh.quaternion.copy(q);
+            cylMesh.renderOrder = 19;
+            this.sizeGroup.add(cylMesh);
+
+            const halfL = 0.5 * geom.length;
+            this.addContourRing(
+              this.sizeGroup,
+              vAdd(drawOrig, vScale(geom.axis, -halfL)),
+              geom.axis,
+              geom.radius,
+              shellCol,
+              isDashed,
+            );
+            this.addContourRing(
+              this.sizeGroup,
+              vAdd(drawOrig, vScale(geom.axis, halfL)),
+              geom.axis,
+              geom.radius,
+              shellCol,
+              isDashed,
+            );
+            if (spec.operator === 'GG' || spec.operator === 'GC') {
+              this.addContourRing(this.sizeGroup, drawOrig, geom.axis, geom.radius, shellCol, true);
+            }
+            // For Ⓔ (Hüllbedingung), show the ideal straight MMS gauge axis for contrast with the bent centerline!
+            if (spec.operator === 'E') {
+              const padAx = geom.length * 0.14;
+              const p0 = vAdd(drawOrig, vScale(geom.axis, -(halfL + padAx)));
+              const p1 = vAdd(drawOrig, vScale(geom.axis, halfL + padAx));
+              const dashAx = Math.max(0.9, geom.length * 0.08);
+              const axLine = new THREE.Line(
+                new THREE.BufferGeometry().setFromPoints([
+                  new THREE.Vector3(...p0),
+                  new THREE.Vector3(...p1),
+                ]),
+                new THREE.LineDashedMaterial({
+                  color: shellCol,
+                  dashSize: dashAx,
+                  gapSize: dashAx * 0.55,
+                  transparent: true,
+                  opacity: 0.82,
+                  depthTest: false,
+                }),
+              );
+              axLine.computeLineDistances();
+              axLine.renderOrder = 22;
+              this.sizeGroup.add(axLine);
+            }
+          } else if (geom.kind === 'sphere') {
+            const drawCenter = vAdd(geom.center, partOff);
+            const sphMesh = new THREE.Mesh(
+              new THREE.SphereGeometry(geom.radius, 36, 24),
+              new THREE.MeshBasicMaterial({
+                color: shellCol,
+                transparent: true,
+                opacity: shellOpacity,
+                side: THREE.DoubleSide,
+                depthWrite: false,
+              }),
+            );
+            sphMesh.position.set(drawCenter[0], drawCenter[1], drawCenter[2]);
+            sphMesh.renderOrder = 19;
+            this.sizeGroup.add(sphMesh);
+
+            this.addContourRing(this.sizeGroup, drawCenter, [0, 0, 1], geom.radius, shellCol, isDashed);
+            this.addContourRing(this.sizeGroup, drawCenter, [1, 0, 0], geom.radius, shellCol, isDashed);
+            this.addContourRing(this.sizeGroup, drawCenter, [0, 1, 0], geom.radius, shellCol, isDashed);
+          } else if (geom.kind === 'parallel_planes') {
+            const partnerFeat = spec.secondaryTargetId
+              ? this.model.features.find((f) => f.id === spec.secondaryTargetId)
+              : undefined;
+            const fallbackR = Math.max(targetFeat.radius ?? 10, partnerFeat?.radius ?? 10);
+            this.addPlaneZonePlate(
+              this.sizeGroup,
+              targetFeat,
+              geom.origin1,
+              geom.normal,
+              fallbackR,
+              0.08,
+              shellCol,
+              shellCol,
+              shellOpacity,
+              19,
+              partOff,
+            );
+            this.addPlaneZonePlate(
+              this.sizeGroup,
+              partnerFeat ?? targetFeat,
+              geom.origin2,
+              geom.normal,
+              fallbackR,
+              0.08,
+              shellCol,
+              shellCol,
+              shellOpacity,
+              19,
+              partOff,
+            );
+          }
+
+          // Gold contact points where the deformed surface kisses the associated GX / GN / GC / E ideal geometry!
+          if (geom.contactPoints.length > 0) {
+            const goldMat = new THREE.MeshBasicMaterial({ color: goldCol, depthTest: false });
+            for (const cp of geom.contactPoints) {
+              const p = vAdd(cp, partOff);
+              const cMesh = new THREE.Mesh(contactGeo.clone(), goldMat);
+              cMesh.position.set(p[0], p[1], p[2]);
+              cMesh.renderOrder = 26;
+              this.sizeGroup.add(cMesh);
+            }
+          }
+        }
+
+        // For Ⓔ (Hüllbedingung / Taylor Principle), ALSO render the governing LMS two-point caliper!
+        if (spec.operator === 'E') {
+          if (meas.isInternal) {
+            drawCaliper(meas.maxSample.p1, meas.maxSample.p2, maxCol); // Internal LMS = LP_max <= d_max
+          } else {
+            drawCaliper(meas.minSample.p1, meas.minSample.p2, minCol); // External LMS = LP_min >= d_min
+          }
         }
       }
       sphereGeo.dispose();
+      contactGeo.dispose();
     }
     this.lastDeformMaxUtil = maxUtil;
 
@@ -2401,24 +2566,28 @@ export class ThreeViewport {
         ctx.restore();
       }
 
-      // 4. DIN EN ISO 14405-1 Linear Size Callouts ((LP) Lokales Zweipunktmaß)
-      const sizeAccent = '#c026d3';
+      // 4. DIN EN ISO 14405-1 Linear Size Callouts (LP / GG / GX / GN / GC / Ⓔ)
       for (const spec of this.sizeTolerances) {
         if (!spec.active) continue;
         const feat = this.model.features.find((f) => f.id === spec.targetId);
         if (!feat || this.getPartMode(feat.partName) === 'hidden') continue;
         const meas = this.lastSizeMeasurements.find((m) => m.specId === spec.id) ?? null;
+        const sizeAccent = SIZE_OPERATOR_META[spec.operator].color;
 
         let anchor3D: Vec3 = feat.origin;
         if (meas) {
-          anchor3D = [
-            0.5 * (meas.maxSample.p1[0] + meas.maxSample.p2[0]),
-            0.5 * (meas.maxSample.p1[1] + meas.maxSample.p2[1]),
-            0.5 * (meas.maxSample.p1[2] + meas.maxSample.p2[2]),
-          ];
-          // For cylinders/spheres, anchor directly on one end of the LP_max caliper on the surface rim
-          if (spec.kind === 'cylinder_diameter' || spec.kind === 'sphere_diameter') {
+          if (spec.operator !== 'LP' && meas.associatedGeom?.contactPoints?.length) {
+            anchor3D = meas.associatedGeom.contactPoints[0];
+          } else if (spec.operator !== 'LP' && meas.associatedGeom?.kind === 'parallel_planes') {
+            anchor3D = meas.associatedGeom.origin1;
+          } else if (spec.kind === 'cylinder_diameter' || spec.kind === 'sphere_diameter') {
             anchor3D = meas.maxSample.p1;
+          } else {
+            anchor3D = [
+              0.5 * (meas.maxSample.p1[0] + meas.maxSample.p2[0]),
+              0.5 * (meas.maxSample.p1[1] + meas.maxSample.p2[1]),
+              0.5 * (meas.maxSample.p1[2] + meas.maxSample.p2[2]),
+            ];
           }
         }
         anchor3D = this.shiftPt(anchor3D, feat.partName);
@@ -2427,9 +2596,7 @@ export class ThreeViewport {
 
         const mainText = formatSizeSpecLabel(spec);
         const hasLive = !!meas && !!this.deformState?.enabled;
-        const subText = hasLive && meas
-          ? `LP: ${formatDinDecimal(meas.minSizeMm, 3)}…${formatDinDecimal(meas.maxSizeMm, 3)} ${meas.inTolerance ? '✓' : '✗'}`
-          : '';
+        const subText = hasLive && meas ? formatSizeLiveSummary(meas, true) : '';
 
         ctx.save();
         ctx.font = '600 11px "JetBrains Mono", ui-monospace, monospace';
@@ -2476,7 +2643,7 @@ export class ThreeViewport {
         ctx.textBaseline = 'middle';
         ctx.fillText(mainText, x0 + 9, hasLive ? y0 + 11 : cy + 0.5);
 
-        // Live measured LP range line
+        // Live measured operator readout line
         if (hasLive && meas) {
           ctx.fillStyle = meas.inTolerance
             ? this.isLightTheme

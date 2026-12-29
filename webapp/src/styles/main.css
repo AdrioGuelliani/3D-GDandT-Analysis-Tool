@@ -2013,7 +2013,7 @@ select {
   font-weight: 700;
 }
 
-/* ==================== DIN EN ISO 14405-1 LINEAR SIZE TOLERANCES (LP) ==================== */
+/* ==================== DIN EN ISO 14405-1 LINEAR SIZE TOLERANCES & OPERATORS ==================== */
 .editor-pane {
   display: flex;
   flex-direction: column;
@@ -2044,6 +2044,7 @@ select {
   color: var(--text-primary);
 }
 
+/* Color-coded DIN EN ISO 14405-1 operator badges */
 .size-op-badge {
   display: inline-flex;
   align-items: center;
@@ -2058,9 +2059,163 @@ select {
   white-space: nowrap;
 }
 
-[data-theme='light'] .size-op-badge {
+.size-op-badge.op-GG,
+.tree-lp-badge.op-GG {
+  background: rgba(6, 182, 212, 0.18);
+  border-color: rgba(6, 182, 212, 0.5);
+  color: #22d3ee;
+}
+
+.size-op-badge.op-GX,
+.tree-lp-badge.op-GX {
+  background: rgba(16, 185, 129, 0.18);
+  border-color: rgba(16, 185, 129, 0.5);
+  color: #34d399;
+}
+
+.size-op-badge.op-GN,
+.tree-lp-badge.op-GN {
+  background: rgba(249, 115, 22, 0.18);
+  border-color: rgba(249, 115, 22, 0.5);
+  color: #fb923c;
+}
+
+.size-op-badge.op-GC,
+.tree-lp-badge.op-GC {
+  background: rgba(139, 92, 246, 0.18);
+  border-color: rgba(139, 92, 246, 0.5);
+  color: #a78bfa;
+}
+
+.size-op-badge.op-E,
+.tree-lp-badge.op-E {
+  background: rgba(234, 179, 8, 0.2);
+  border-color: rgba(234, 179, 8, 0.55);
+  color: #facc15;
+}
+
+[data-theme='light'] .size-op-badge,
+[data-theme='light'] .tree-lp-badge {
   color: #a21caf;
   background: rgba(192, 38, 211, 0.12);
+}
+
+[data-theme='light'] .size-op-badge.op-GG,
+[data-theme='light'] .tree-lp-badge.op-GG {
+  color: #0e7490;
+  background: rgba(6, 182, 212, 0.12);
+}
+
+[data-theme='light'] .size-op-badge.op-GX,
+[data-theme='light'] .tree-lp-badge.op-GX {
+  color: #047857;
+  background: rgba(16, 185, 129, 0.12);
+}
+
+[data-theme='light'] .size-op-badge.op-GN,
+[data-theme='light'] .tree-lp-badge.op-GN {
+  color: #c2410c;
+  background: rgba(249, 115, 22, 0.12);
+}
+
+[data-theme='light'] .size-op-badge.op-GC,
+[data-theme='light'] .tree-lp-badge.op-GC {
+  color: #6d28d9;
+  background: rgba(139, 92, 246, 0.12);
+}
+
+[data-theme='light'] .size-op-badge.op-E,
+[data-theme='light'] .tree-lp-badge.op-E {
+  color: #a16207;
+  background: rgba(234, 179, 8, 0.16);
+}
+
+/* 3x2 Operator Picker Grid in Editor Tab */
+.size-op-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 5px;
+}
+
+.size-op-btn {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 1px;
+  padding: 5px 4px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-input);
+  color: var(--text-secondary);
+  cursor: pointer;
+  transition: background 0.12s ease, border-color 0.12s ease, color 0.12s ease, transform 0.08s ease;
+}
+
+.size-op-btn:hover {
+  background: var(--bg-panel-hover);
+  border-color: var(--border-strong);
+  color: var(--text-primary);
+}
+
+.size-op-btn-sym {
+  font-family: var(--font-mono);
+  font-size: 12px;
+  font-weight: 700;
+  line-height: 1.15;
+}
+
+.size-op-btn-lbl {
+  font-size: 9.5px;
+  line-height: 1.1;
+  color: var(--text-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  max-width: 100%;
+}
+
+.size-op-btn.active {
+  border-color: var(--op-color, #c026d3);
+  background: color-mix(in srgb, var(--op-color, #c026d3) 18%, var(--bg-input));
+  color: var(--text-primary);
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--op-color, #c026d3) 45%, transparent);
+}
+
+.size-op-btn.active .size-op-btn-sym {
+  color: var(--op-color, #e879f9);
+}
+
+.size-op-btn.active .size-op-btn-lbl {
+  color: var(--text-secondary);
+}
+
+.size-op-desc {
+  font-size: 10.5px;
+  line-height: 1.38;
+  color: var(--text-secondary);
+  padding: 6px 8px;
+  border-radius: var(--radius-sm);
+  background: var(--bg-input);
+  border: 1px solid var(--border-subtle);
+  border-left: 3px solid var(--op-color, #c026d3);
+}
+
+.size-op-desc-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  margin-bottom: 2px;
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.size-op-desc-ref {
+  font-family: var(--font-mono);
+  font-size: 9.5px;
+  font-weight: 500;
+  color: var(--text-muted);
 }
 
 .size-info-sub {
@@ -2124,10 +2279,22 @@ select {
   transition: background 0.1s ease, border-color 0.1s ease;
 }
 
+.size-din-frame.op-GG { border-left-color: #06b6d4; }
+.size-din-frame.op-GX { border-left-color: #10b981; }
+.size-din-frame.op-GN { border-left-color: #f97316; }
+.size-din-frame.op-GC { border-left-color: #8b5cf6; }
+.size-din-frame.op-E  { border-left-color: #eab308; }
+
 .size-din-frame:hover {
   background: rgba(192, 38, 211, 0.14);
   border-color: #c026d3;
 }
+
+.size-din-frame.op-GG:hover { background: rgba(6, 182, 212, 0.14); border-color: #06b6d4; }
+.size-din-frame.op-GX:hover { background: rgba(16, 185, 129, 0.14); border-color: #10b981; }
+.size-din-frame.op-GN:hover { background: rgba(249, 115, 22, 0.14); border-color: #f97316; }
+.size-din-frame.op-GC:hover { background: rgba(139, 92, 246, 0.14); border-color: #8b5cf6; }
+.size-din-frame.op-E:hover  { background: rgba(234, 179, 8, 0.16); border-color: #eab308; }
 
 .size-nom {
   font-size: 12px;
@@ -2179,10 +2346,6 @@ select {
   color: #e879f9;
 }
 
-[data-theme='light'] .tree-lp-badge {
-  color: #a21caf;
-}
-
 .ctx-size-box {
   display: flex;
   flex-direction: column;
@@ -2191,6 +2354,38 @@ select {
   border-radius: var(--radius-sm);
   border: 1px solid rgba(192, 38, 211, 0.32);
   background: rgba(192, 38, 211, 0.06);
+}
+
+.ctx-size-ops,
+.pop-size-ops {
+  display: grid;
+  grid-template-columns: repeat(6, minmax(0, 1fr));
+  gap: 3px;
+}
+
+.ctx-size-op-btn {
+  padding: 3px 2px;
+  border-radius: 4px;
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-input);
+  color: var(--text-secondary);
+  font-family: var(--font-mono);
+  font-size: 10px;
+  font-weight: 700;
+  text-align: center;
+  cursor: pointer;
+  transition: background 0.1s ease, border-color 0.1s ease, color 0.1s ease;
+}
+
+.ctx-size-op-btn:hover {
+  border-color: var(--border-strong);
+  color: var(--text-primary);
+}
+
+.ctx-size-op-btn.active {
+  border-color: var(--op-color, #c026d3);
+  background: color-mix(in srgb, var(--op-color, #c026d3) 22%, var(--bg-input));
+  color: var(--text-primary);
 }
 
 .ctx-size-toggle {

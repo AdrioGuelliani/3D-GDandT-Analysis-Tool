@@ -1,4 +1,5 @@
 import type { CadFeature, CadModel, FaceMeshData } from '../cad/types';
+import { isValidSizeOperator } from '../gdt/sizeTolerance';
 import {
   createDefaultDatumAssociations,
   type AssemblyClosingSpec,
@@ -280,7 +281,12 @@ export function deserializeProjectFromJson(jsonText: string): SavedProject {
     datums: raw.datums ?? { A: null, B: null, C: null },
     datumAssociations: sanitizeDatumAssociations(raw.datumAssociations),
     tolerances: Array.isArray(raw.tolerances) ? raw.tolerances : [],
-    sizeTolerances: Array.isArray(raw.sizeTolerances) ? raw.sizeTolerances : [],
+    sizeTolerances: Array.isArray(raw.sizeTolerances)
+      ? raw.sizeTolerances.map((s) => ({
+          ...s,
+          operator: isValidSizeOperator((s as { operator?: unknown }).operator) ? s.operator : 'LP',
+        }))
+      : [],
     assemblyMates: Array.isArray(raw.assemblyMates) ? raw.assemblyMates : [],
     assemblyClosing: raw.assemblyClosing ?? null,
     assemblyView: raw.assemblyView ?? {

@@ -45,14 +45,18 @@ import { runSdtSimulation } from '../gdt/sdtSolver';
 import {
   detectSizeFeatureCandidate,
   findOppositeParallelPlanes,
+  formatSizeLiveSummary,
   formatSizeSpecLabel,
+  measureSizeTolerance,
   measureTwoPointSize,
+  SIZE_OPERATOR_ORDER,
 } from '../gdt/sizeTolerance';
 import type {
   AssemblyMate,
   DatumAssociationMap,
   DatumMap,
   DeformState,
+  SizeOperator,
   SizeToleranceSpec,
   ToleranceSpec,
 } from '../gdt/types';
@@ -2016,61 +2020,62 @@ describe('DIN EN ISO 5459 Per-Specification Datum Reference Frames (Independent 
   });
 });
 
-describe('DIN EN ISO 14405-1 Linear Size Tolerances — Local Two-Point Size (LP)', () => {
-  const buildSphereFeature = (id: string, radius: number): CadFeature => {
-    const rings = 14;
-    const segs = 28;
-    const pos: number[] = [];
-    const nrm: number[] = [];
-    const idx: number[] = [];
-    for (let j = 0; j <= rings; j++) {
-      const phi = -Math.PI / 2 + (j / rings) * Math.PI;
-      const cp = Math.cos(phi);
-      const sp = Math.sin(phi);
-      for (let i = 0; i < segs; i++) {
-        const th = (i / segs) * Math.PI * 2;
-        const nx = cp * Math.cos(th);
-        const ny = cp * Math.sin(th);
-        const nz = sp;
-        pos.push(radius * nx, radius * ny, radius * nz);
-        nrm.push(nx, ny, nz);
-      }
+const buildSphereFeature = (id: string, radius: number): CadFeature => {
+  const rings = 14;
+  const segs = 28;
+  const pos: number[] = [];
+  const nrm: number[] = [];
+  const idx: number[] = [];
+  for (let j = 0; j <= rings; j++) {
+    const phi = -Math.PI / 2 + (j / rings) * Math.PI;
+    const cp = Math.cos(phi);
+    const sp = Math.sin(phi);
+    for (let i = 0; i < segs; i++) {
+      const th = (i / segs) * Math.PI * 2;
+      const nx = cp * Math.cos(th);
+      const ny = cp * Math.sin(th);
+      const nz = sp;
+      pos.push(radius * nx, radius * ny, radius * nz);
+      nrm.push(nx, ny, nz);
     }
-    for (let j = 0; j < rings; j++) {
-      for (let i = 0; i < segs; i++) {
-        const iNext = (i + 1) % segs;
-        const a = j * segs + i;
-        const b = j * segs + iNext;
-        const c = (j + 1) * segs + i;
-        const d = (j + 1) * segs + iNext;
-        idx.push(a, b, d, a, d, c);
-      }
+  }
+  for (let j = 0; j < rings; j++) {
+    for (let i = 0; i < segs; i++) {
+      const iNext = (i + 1) % segs;
+      const a = j * segs + i;
+      const b = j * segs + iNext;
+      const c = (j + 1) * segs + i;
+      const d = (j + 1) * segs + iNext;
+      idx.push(a, b, d, a, d, c);
     }
-    return {
-      id,
-      name: `${id} – Kugel (S⌀${radius * 2})`,
-      partName: 'Kugelteil',
-      type: 'sphere',
-      derived: false,
-      parentId: null,
-      selectable: true,
-      origin: [0, 0, 0],
-      axis: [0, 0, 1],
-      radius,
-      length: 0,
-      halfAngleDeg: null,
-      isInternal: false,
-      area: 4 * Math.PI * radius * radius,
-      bbox: [-radius, -radius, -radius, radius, radius, radius],
-      axialMin: -radius,
-      axialMax: radius,
-      mesh: {
-        positions: new Float32Array(pos),
-        normals: new Float32Array(nrm),
-        indices: new Uint32Array(idx),
-      },
-    };
+  }
+  return {
+    id,
+    name: `${id} – Kugel (S⌀${radius * 2})`,
+    partName: 'Kugelteil',
+    type: 'sphere',
+    derived: false,
+    parentId: null,
+    selectable: true,
+    origin: [0, 0, 0],
+    axis: [0, 0, 1],
+    radius,
+    length: 0,
+    halfAngleDeg: null,
+    isInternal: false,
+    area: 4 * Math.PI * radius * radius,
+    bbox: [-radius, -radius, -radius, radius, radius, radius],
+    axialMin: -radius,
+    axialMax: radius,
+    mesh: {
+      positions: new Float32Array(pos),
+      normals: new Float32Array(nrm),
+      indices: new Uint32Array(idx),
+    },
   };
+};
+
+describe('DIN EN ISO 14405-1 Linear Size Tolerances — Local Two-Point Size (LP)', () => {
 
   it('Detects eligible ISO 14405-1 Features of Size (cylinder, axis->cylinder, sphere, opposite parallel planes) and rejects cones', () => {
     const cylModel = createSimpleCylinderModel();
@@ -2401,6 +2406,315 @@ describe('DIN EN ISO 14405-1 Linear Size Tolerances — Local Two-Point Size (LP
     expect(measPl.inTolerance).toBe(true);
   });
 });
+
+describe('DIN EN ISO 14405-1 Size Specification Operators (GG, GX, GN, GC, Ⓔ)', () => {
+  it('Evaluates all 6 operators on cylinders strictly in tolerance, ampScale-invariant, and obeys GX <= GG/GC <= GN', () => {
+    const model = createSimpleCylinderModel();
+    const cyl = model.features.find((f) => f.id === 'F001')!;
+    const phases = [0.06, 0.25, 0.48, 0.72, 0.91];
+
+    for (const op of SIZE_OPERATOR_ORDER) {
+      const spec: SizeToleranceSpec = {
+        id: `S_${op}`,
+        targetId: cyl.id,
+        kind: 'cylinder_diameter',
+        operator: op,
+        nominalMm: 20,
+        upperDevMm: 0.05,
+        lowerDevMm: -0.05,
+        active: true,
+      };
+      for (const phase of phases) {
+        const st50: DeformState = { ...DEFAULT_DEFORM, enabled: true, playing: true, phase, strength: 1.0, ampScale: 50 };
+        const st140: DeformState = { ...st50, ampScale: 140 };
+        const d50 = deformFaceMesh(cyl, model, [], st50, 50, null, undefined, [spec]);
+        const d140 = deformFaceMesh(cyl, model, [], st140, 140, null, undefined, [spec]);
+
+        const m50 = measureSizeTolerance(
+          spec,
+          model,
+          new Map([[cyl.id, d50.positions]]),
+          new Map([[cyl.id, d50.effectiveVisualScale ?? 50]]),
+          50,
+        )!;
+        const m140 = measureSizeTolerance(
+          spec,
+          model,
+          new Map([[cyl.id, d140.positions]]),
+          new Map([[cyl.id, d140.effectiveVisualScale ?? 140]]),
+          140,
+        )!;
+
+        expect(m50).not.toBeNull();
+        expect(m50.inTolerance).toBe(true);
+        expect(m140.inTolerance).toBe(true);
+        if (op !== 'LP') {
+          expect(m50.associatedGeom?.kind).toBe('cylinder');
+          expect(Math.abs((m50.evaluatedSizeMm ?? 0) - (m140.evaluatedSizeMm ?? 0))).toBeLessThan(1.5e-3);
+        }
+        if (op === 'GX' || op === 'GN' || op === 'GC' || op === 'E') {
+          expect((m50.associatedGeom?.contactPoints.length ?? 0)).toBeGreaterThanOrEqual(2);
+        }
+      }
+    }
+
+    // Mathematical ordering theorem on ONE identical deformed surface: GX <= GG <= GN and GX <= GC <= GN
+    const ggSpec: SizeToleranceSpec = {
+      id: 'S_GG_ORD',
+      targetId: cyl.id,
+      kind: 'cylinder_diameter',
+      operator: 'GG',
+      nominalMm: 20,
+      upperDevMm: 0.05,
+      lowerDevMm: -0.05,
+      active: true,
+    };
+    const stOrd: DeformState = { ...DEFAULT_DEFORM, enabled: true, playing: true, phase: 0.35, strength: 1.0 };
+    const defOrd = deformFaceMesh(cyl, model, [], stOrd, 85, null, undefined, [ggSpec]);
+    const posMap = new Map([[cyl.id, defOrd.positions]]);
+    const scaleMap = new Map([[cyl.id, defOrd.effectiveVisualScale ?? 85]]);
+
+    const evalOp = (op: SizeOperator) =>
+      measureSizeTolerance({ ...ggSpec, id: `O_${op}`, operator: op }, model, posMap, scaleMap, 85)!;
+    const mGX = evalOp('GX');
+    const mGG = evalOp('GG');
+    const mGC = evalOp('GC');
+    const mGN = evalOp('GN');
+
+    expect(mGX.evaluatedSizeMm!).toBeLessThanOrEqual(mGG.evaluatedSizeMm! + 1e-4);
+    expect(mGG.evaluatedSizeMm!).toBeLessThanOrEqual(mGN.evaluatedSizeMm! + 1e-4);
+    expect(mGX.evaluatedSizeMm!).toBeLessThanOrEqual(mGC.evaluatedSizeMm! + 1e-4);
+    expect(mGC.evaluatedSizeMm!).toBeLessThanOrEqual(mGN.evaluatedSizeMm! + 1e-4);
+    expect(mGN.evaluatedSizeMm! - mGX.evaluatedSizeMm!).toBeGreaterThan(0.01);
+  });
+
+  it('Enforces Taylor Principle Ⓔ (Hüllbedingung) on both external shafts (GN + LP_min) and internal bores (GX + LP_max)', () => {
+    // 1. External shaft: MMS = d_max (GN <= d_max), LMS = d_min (LP_min >= d_min), form tightens smoothly near MMS!
+    const cylModel = createSimpleCylinderModel();
+    const shaft = cylModel.features.find((f) => f.id === 'F001')!;
+    const extSpec: SizeToleranceSpec = {
+      id: 'S_E_EXT',
+      targetId: shaft.id,
+      kind: 'cylinder_diameter',
+      operator: 'E',
+      nominalMm: 20,
+      upperDevMm: 0.05,
+      lowerDevMm: -0.05,
+      active: true,
+    };
+
+    let minFormNearMms = Infinity;
+    let maxFormNearLms = 0;
+    for (let k = 0; k < 12; k++) {
+      const phase = k / 12;
+      const st: DeformState = { ...DEFAULT_DEFORM, enabled: true, playing: true, phase, strength: 1.0 };
+      const def = deformFaceMesh(shaft, cylModel, [], st, 85, null, undefined, [extSpec]);
+      const meas = measureSizeTolerance(
+        extSpec,
+        cylModel,
+        new Map([[shaft.id, def.positions]]),
+        new Map([[shaft.id, def.effectiveVisualScale ?? 85]]),
+        85,
+      )!;
+      expect(meas.isInternal).toBe(false);
+      expect(meas.envelopeOperator).toBe('GN');
+      expect(meas.envelopeOk).toBe(true);
+      expect(meas.lmsOk).toBe(true);
+      expect(meas.inTolerance).toBe(true);
+      expect(meas.envelopeSizeMm!).toBeLessThanOrEqual(20.05 + 3e-4);
+      expect(meas.minSizeMm).toBeGreaterThanOrEqual(19.95 - 3e-4);
+      const span = meas.formSpanMm ?? 0;
+      if (span < minFormNearMms) minFormNearMms = span;
+      if (span > maxFormNearLms) maxFormNearLms = span;
+    }
+    // Taylor Principle signature: near MMS, radial form tightens sharply compared to near LMS!
+    expect(minFormNearMms).toBeLessThan(maxFormNearLms * 0.25);
+
+    // 2. Internal bore (Flange central bore in Flange+Bushing assembly): MMS = d_min (GX >= d_min), LMS = d_max (LP_max <= d_max)
+    const asmModel = createFlangeAssemblyModel();
+    const bore = asmModel.features.find((f) => f.type === 'cylinder' && f.isInternal)!;
+    expect(bore).toBeDefined();
+    const nomD = (bore.radius ?? 10) * 2;
+    const intSpec: SizeToleranceSpec = {
+      id: 'S_E_INT',
+      targetId: bore.id,
+      kind: 'cylinder_diameter',
+      operator: 'E',
+      nominalMm: nomD,
+      upperDevMm: 0.04,
+      lowerDevMm: 0.0,
+      active: true,
+    };
+
+    for (const phase of [0.1, 0.35, 0.65, 0.9]) {
+      const st: DeformState = { ...DEFAULT_DEFORM, enabled: true, playing: true, phase, strength: 1.0 };
+      const def = deformFaceMesh(bore, asmModel, [], st, 85, null, undefined, [intSpec]);
+      const meas = measureSizeTolerance(
+        intSpec,
+        asmModel,
+        new Map([[bore.id, def.positions]]),
+        new Map([[bore.id, def.effectiveVisualScale ?? 85]]),
+        85,
+      )!;
+      expect(meas.isInternal).toBe(true);
+      expect(meas.envelopeOperator).toBe('GX');
+      expect(meas.envelopeOk).toBe(true);
+      expect(meas.lmsOk).toBe(true);
+      expect(meas.inTolerance).toBe(true);
+      expect(meas.envelopeSizeMm!).toBeGreaterThanOrEqual(nomD - 3e-4);
+      expect(meas.maxSizeMm).toBeLessThanOrEqual(nomD + 0.04 + 3e-4);
+    }
+  });
+
+  it('Evaluates all 6 operators on spheres (S⌀16 ±0.040) and opposite parallel planes (40 ±0.050) strictly in tolerance', () => {
+    // A. Sphere
+    const sph = buildSphereFeature('F001', 8);
+    const sphModel: CadModel = {
+      id: 'sph_ops_test',
+      name: 'Kugel Operatoren',
+      source: 'builtin',
+      partNames: ['Kugelteil'],
+      features: [sph],
+      bbox: [-8, -8, -8, 8, 8, 8],
+      center: [0, 0, 0],
+      diag: 28,
+    };
+
+    for (const op of SIZE_OPERATOR_ORDER) {
+      const spec: SizeToleranceSpec = {
+        id: `SPH_${op}`,
+        targetId: 'F001',
+        kind: 'sphere_diameter',
+        operator: op,
+        nominalMm: 16,
+        upperDevMm: 0.04,
+        lowerDevMm: -0.04,
+        active: true,
+      };
+      for (const phase of [0.15, 0.55, 0.85]) {
+        const st: DeformState = { ...DEFAULT_DEFORM, enabled: true, playing: true, phase, strength: 1.0 };
+        const def = deformFaceMesh(sph, sphModel, [], st, 85, null, undefined, [spec]);
+        const meas = measureSizeTolerance(
+          spec,
+          sphModel,
+          new Map([[sph.id, def.positions]]),
+          new Map([[sph.id, def.effectiveVisualScale ?? 85]]),
+          85,
+        )!;
+        expect(meas.inTolerance).toBe(true);
+        if (op !== 'LP') expect(meas.associatedGeom?.kind).toBe('sphere');
+      }
+    }
+
+    // B. Opposite parallel planes
+    const cylModel = createSimpleCylinderModel();
+    const fTop = cylModel.features.find((f) => f.id === 'F002')!;
+    const fBot = cylModel.features.find((f) => f.id === 'F003')!;
+
+    for (const op of SIZE_OPERATOR_ORDER) {
+      const spec: SizeToleranceSpec = {
+        id: `PL_${op}`,
+        targetId: fTop.id,
+        secondaryTargetId: fBot.id,
+        kind: 'parallel_planes',
+        operator: op,
+        nominalMm: 40,
+        upperDevMm: 0.05,
+        lowerDevMm: -0.05,
+        active: true,
+      };
+      for (const phase of [0.12, 0.45, 0.78]) {
+        const st: DeformState = { ...DEFAULT_DEFORM, enabled: true, playing: true, phase, strength: 1.0 };
+        const dTop = deformFaceMesh(fTop, cylModel, [], st, 85, null, undefined, [spec]);
+        const dBot = deformFaceMesh(fBot, cylModel, [], st, 85, null, undefined, [spec]);
+        const meas = measureSizeTolerance(
+          spec,
+          cylModel,
+          new Map([
+            [fTop.id, dTop.positions],
+            [fBot.id, dBot.positions],
+          ]),
+          new Map([
+            [fTop.id, dTop.effectiveVisualScale ?? 85],
+            [fBot.id, dBot.effectiveVisualScale ?? 85],
+          ]),
+          85,
+        )!;
+        expect(meas.inTolerance).toBe(true);
+        if (op !== 'LP') expect(meas.associatedGeom?.kind).toBe('parallel_planes');
+        if (op === 'GX' || op === 'GN' || op === 'GC' || op === 'E') {
+          expect(meas.associatedGeom?.contactPoints.length ?? 0).toBeGreaterThanOrEqual(2);
+        }
+      }
+    }
+  });
+
+  it('Evaluates all 6 operators on real OpenCascade-WASM einfacher_zylinder.step, formats labels, and round-trips operators in projectStore', async () => {
+    const buf = new Uint8Array(readFileSync(resolve(SAMPLE_DIR, 'einfacher_zylinder.step')));
+    const model = await loadStepBuffer(buf, 'einfacher_zylinder.step');
+    const cyl = model.features.find((f) => f.type === 'cylinder')!;
+    const nomD = (cyl.radius ?? 10) * 2;
+    const st: DeformState = { ...DEFAULT_DEFORM, enabled: true, playing: true, phase: 0.35, strength: 1.0 };
+
+    const allSpecs: SizeToleranceSpec[] = SIZE_OPERATOR_ORDER.map((op, i) => ({
+      id: `S${i + 1}`,
+      targetId: cyl.id,
+      kind: 'cylinder_diameter',
+      operator: op,
+      nominalMm: nomD,
+      upperDevMm: 0.05,
+      lowerDevMm: -0.05,
+      active: true,
+    }));
+
+    for (const spec of allSpecs) {
+      const def = deformFaceMesh(cyl, model, [], st, 85, null, undefined, [spec]);
+      const meas = measureSizeTolerance(
+        spec,
+        model,
+        new Map([[cyl.id, def.positions]]),
+        new Map([[cyl.id, def.effectiveVisualScale ?? 85]]),
+        85,
+      )!;
+      expect(meas.inTolerance).toBe(true);
+      expect(formatSizeLiveSummary(meas, false)).toContain('✓');
+    }
+
+    expect(formatSizeSpecLabel(allSpecs[0])).toContain('(LP)');
+    expect(formatSizeSpecLabel(allSpecs[1])).toContain('(GG)');
+    expect(formatSizeSpecLabel(allSpecs[2])).toContain('(GX)');
+    expect(formatSizeSpecLabel(allSpecs[3])).toContain('(GN)');
+    expect(formatSizeSpecLabel(allSpecs[4])).toContain('(GC)');
+    expect(formatSizeSpecLabel(allSpecs[5])).toContain('Ⓔ');
+
+    // Persistence round-trip for all 6 operators + fallback sanitization for unknown operator
+    const proj: SavedProject = {
+      id: createProjectId(),
+      name: 'ISO 14405-1 Alle Operatoren',
+      sourceFileName: 'einfacher_zylinder.step',
+      createdAt: 1000,
+      updatedAt: 2000,
+      model,
+      datums: { A: null, B: null, C: null },
+      tolerances: [],
+      sizeTolerances: allSpecs,
+      assemblyMates: [],
+      assemblyClosing: null,
+      assemblyView: { partModes: {}, colorByPart: true, explodeFactor: 0, showMates: true },
+      functionalLimitMm: 0.1,
+      deform: { ampScale: 85 },
+    };
+    const json = serializeProjectToJson(proj);
+    const restored = deserializeProjectFromJson(json);
+    expect(restored.sizeTolerances?.map((s) => s.operator)).toEqual(SIZE_OPERATOR_ORDER);
+
+    const corruptObj = JSON.parse(json);
+    corruptObj.project.sizeTolerances[2].operator = 'UNKNOWN_OP';
+    const sanitized = deserializeProjectFromJson(JSON.stringify(corruptObj));
+    expect(sanitized.sizeTolerances?.[2].operator).toBe('LP');
+  });
+});
+
 
 
 
